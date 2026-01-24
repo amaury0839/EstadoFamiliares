@@ -14,6 +14,13 @@ from google_drive_sync import (
     get_drive_service,
     resolve_folder_id,
     upload_file,
+from estado_financiero import (
+    build_outputs,
+    file_hash,
+    generate_summary,
+    load_history,
+    process_folder,
+    save_history,
 )
 
 
@@ -93,7 +100,7 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[Optional[object],
 
 
 st.set_page_config(
-    page_title="App de control financiero - Familia Angeles Delgado",
+    page_title="App de control financiero - Finanzas Angeles Delgado",
     layout="wide",
 )
 
@@ -103,11 +110,11 @@ if "authenticated" not in st.session_state:
 if not st.session_state["authenticated"]:
     with st.sidebar:
         render_login()
-    st.title("App de control financiero de la Familia Angeles Delgado")
+    st.title("App de control financiero de Finanzas Angeles Delgado")
     st.info("Inicia sesión para acceder a la consola financiera.")
     st.stop()
 
-st.title("App de control financiero de la Familia Angeles Delgado")
+st.title("App de control financiero de Finanzas Angeles Delgado")
 st.markdown(
     """
     <div style="padding: 1rem; border-radius: 12px; background: #f6fbff; border: 1px solid #d6e4ff;">
@@ -173,6 +180,9 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
             st.session_state["drive_db_ready"] = True
 elif not drive_enabled:
     st.session_state.pop("drive_db_ready", None)
+    st.subheader("Histórico")
+    guardar_historico = st.toggle("Guardar en histórico", value=True)
+    mostrar_historico = st.toggle("Mostrar histórico", value=True)
 
 uploaded_files = st.file_uploader(
     "Archivos financieros (PDF, CSV, XLS, XLSX)",
@@ -326,6 +336,14 @@ if uploaded_files:
                 st.subheader("Errores")
                 st.dataframe(pd.DataFrame(logs), use_container_width=True)
 
+            if guardar_historico:
+                historico = save_history(transactions, metas)
+                st.success(
+                    "Histórico actualizado: "
+                    f"{historico['transacciones']} transacciones, "
+                    f"{historico['documentos']} documentos."
+                )
+
             with open(output_path, "rb") as handle:
                 st.download_button(
                     "Descargar Excel",
@@ -341,3 +359,41 @@ if uploaded_files:
                     )
 else:
     st.info("Carga al menos un archivo para comenzar.")
+
+if mostrar_historico:
+    st.divider()
+    st.header("Consulta del histórico")
+    historico_df = load_history()
+    if historico_df.empty:
+        st.info("No hay histórico disponible aún.")
+    else:
+        historico_df["fecha"] = pd.to_datetime(historico_df["fecha"], errors="coerce")
+        min_date = historico_df["fecha"].min()
+        max_date = historico_df["fecha"].max()
+        if pd.isna(min_date) or pd.isna(max_date):
+            st.warning("No se pudo interpretar la fecha en el histórico.")
+            filtered = historico_df
+        else:
+            rango = st.date_input(
+                "Rango de fechas",
+                value=(min_date.date(), max_date.date()),
+                min_value=min_date.date(),
+                max_value=max_date.date(),
+            )
+            texto = st.text_input("Buscar descripción", value="")
+            categoria = st.selectbox(
+                "Filtrar por categoría",
+                options=["Todas"] + sorted(historico_df["categoria"].dropna().unique().tolist()),
+                index=0,
+            )
+            filtered = historico_df[
+                (historico_df["fecha"] >= pd.to_datetime(rango[0]))
+                & (historico_df["fecha"] <= pd.to_datetime(rango[1]))
+            ]
+            if texto:
+                filtered = filtered[
+                    filtered["descripcion"].str.contains(texto, case=False, na=False)
+                ]
+            if categoria != "Todas":
+                filtered = filtered[filtered["categoria"] == categoria]
+        st.dataframe(filtered, use_container_width=True)

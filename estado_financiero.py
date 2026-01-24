@@ -1,4 +1,4 @@
-"""App de control financiero de la Familia Angeles Delgado.
+"""App de control financiero de Finanzas Angeles Delgado.
 
 Este archivo es el motor de procesamiento (CLI). Para usar la interfaz web,
 configura la app con app_ui.py o ui_app.py como archivo principal.
@@ -35,6 +35,9 @@ else:  # pragma: no cover - optional dependency
 
 
 BASE_CURRENCY = "USD"
+HISTORY_DIR = os.path.join(os.path.dirname(__file__), "data")
+HISTORY_TRANSACTIONS_FILE = "historico_transacciones.csv"
+HISTORY_DOCUMENTS_FILE = "historico_documentos.csv"
 
 INSTITUTION_RE = re.compile(
     r"(banco|bank|banamex|bbva|hsbc|scotiabank|citibanamex|santander)",
@@ -119,6 +122,93 @@ def file_hash(path: str) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def ensure_history_dir(history_dir: Optional[str] = None) -> str:
+    target = history_dir or HISTORY_DIR
+    os.makedirs(target, exist_ok=True)
+    return target
+
+
+def transaction_id(row: pd.Series) -> str:
+    base = "|".join(
+        [
+            str(row.get("cuenta", "")),
+            str(row.get("fecha", "")),
+            str(row.get("descripcion", "")),
+            str(row.get("monto", "")),
+            str(row.get("documento", "")),
+        ]
+    )
+    return hashlib.sha1(base.encode("utf-8")).hexdigest()
+
+
+def prepare_history_transactions(transactions: pd.DataFrame) -> pd.DataFrame:
+    if transactions.empty:
+        return pd.DataFrame()
+    history = transactions.copy()
+    history["ingestion_ts"] = dt.datetime.utcnow().isoformat(timespec="seconds")
+    history["id"] = history.apply(transaction_id, axis=1)
+    return history
+
+
+def save_history(
+    transactions: pd.DataFrame,
+    metas: List[DocumentMeta],
+    history_dir: Optional[str] = None,
+) -> Dict[str, int]:
+    target_dir = ensure_history_dir(history_dir)
+    transactions_path = os.path.join(target_dir, HISTORY_TRANSACTIONS_FILE)
+    documents_path = os.path.join(target_dir, HISTORY_DOCUMENTS_FILE)
+
+    history_transactions = prepare_history_transactions(transactions)
+    if os.path.exists(transactions_path):
+        existing = pd.read_csv(transactions_path)
+        combined = pd.concat([existing, history_transactions], ignore_index=True)
+    else:
+        combined = history_transactions
+    if not combined.empty and "id" in combined.columns:
+        combined = combined.drop_duplicates(subset=["id"])
+    combined.to_csv(transactions_path, index=False)
+
+    documentos_df = pd.DataFrame(
+        [
+            {
+                "archivo": meta.path,
+                "institucion": meta.institution,
+                "producto": meta.product,
+                "ultimos4": meta.last4,
+                "moneda": meta.currency,
+                "periodo": meta.period,
+                "fecha_corte": meta.statement_date,
+                "fecha_pago": meta.due_date,
+                "titular": meta.holder,
+                "tipo": meta.doc_type,
+                "status": meta.status,
+                "hash": meta.hash,
+            }
+            for meta in metas
+        ]
+    )
+    if os.path.exists(documents_path):
+        existing_docs = pd.read_csv(documents_path)
+        documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
+    if not documentos_df.empty and "hash" in documentos_df.columns:
+        documentos_df = documentos_df.drop_duplicates(subset=["hash", "archivo"])
+    documentos_df.to_csv(documents_path, index=False)
+
+    return {
+        "transacciones": int(combined.shape[0]) if not combined.empty else 0,
+        "documentos": int(documentos_df.shape[0]) if not documentos_df.empty else 0,
+    }
+
+
+def load_history(history_dir: Optional[str] = None) -> pd.DataFrame:
+    target_dir = ensure_history_dir(history_dir)
+    transactions_path = os.path.join(target_dir, HISTORY_TRANSACTIONS_FILE)
+    if not os.path.exists(transactions_path):
+        return pd.DataFrame()
+    return pd.read_csv(transactions_path)
 
 
 def normalize_date(value: str) -> Optional[str]:
@@ -890,10 +980,10 @@ def render_streamlit_notice() -> None:
     import streamlit as st
 
     st.set_page_config(
-        page_title="App de control financiero - Familia Angeles Delgado",
+        page_title="App de control financiero - Finanzas Angeles Delgado",
         layout="centered",
     )
-    st.title("App de control financiero de la Familia Angeles Delgado")
+    st.title("App de control financiero de Finanzas Angeles Delgado")
     st.warning(
         "Este archivo es el motor de procesamiento (CLI). Para usar la interfaz web, "
         "configura la app con `app_ui.py` o `ui_app.py` como archivo principal."
@@ -948,11 +1038,16 @@ def main() -> None:
         default=os.getenv("GEMINI_API_KEY", ""),
         help="API key Gemini (o usa GEMINI_API_KEY).",
     )
+    parser.add_argument(
+        "--save-history",
+        action="store_true",
+        help="Guardar transacciones y documentos procesados en el histórico local.",
+    )
     args = parser.parse_args()
     if not args.input_dir:
         parser.print_help()
         return
-    process_folder(
+    transactions, metas, _, _ = process_folder(
         args.input_dir,
         args.output,
         use_ai=args.use_ai,
@@ -962,6 +1057,8 @@ def main() -> None:
         gemini_api_key=args.gemini_api_key or None,
         gemini_model=args.gemini_model,
     )
+    if args.save_history:
+        save_history(transactions, metas)
 
 
 if __name__ == "__main__":
