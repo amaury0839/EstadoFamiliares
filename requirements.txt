@@ -1,5 +1,5 @@
 pandas
 pdfplumber
 openpyxl
-streamlit
-altair<5
+streamlit>=1.32.0
+altair>=5.0.0
