@@ -379,6 +379,16 @@ def ocr_text_from_page(page: pdfplumber.page.Page) -> str:
         return ""
 
 
+def extract_page_text(page: pdfplumber.page.Page) -> str:
+    try:
+        text = page.extract_text(x_tolerance=2, y_tolerance=2) or ""
+    except TypeError:
+        text = page.extract_text() or ""
+    if text.strip():
+        return text
+    return page.extract_text() or ""
+
+
 def extract_text_from_pdf(
     path: str,
     gemini_api_key: Optional[str] = None,
@@ -388,9 +398,9 @@ def extract_text_from_pdf(
     texts = []
     with pdfplumber.open(path) as pdf:
         total_pages = len(pdf.pages)
-        for page_index, page in enumerate(pdf.pages[:2], start=1):
-            text = page.extract_text() or ""
-            if len(text.strip()) < 20:
+        for page_index, page in enumerate(pdf.pages, start=1):
+            text = extract_page_text(page)
+            if len(text.strip()) < 40:
                 text = text + "\n" + ocr_text_from_page(page)
             texts.append(text)
             notify_progress(
@@ -402,6 +412,8 @@ def extract_text_from_pdf(
                     "total_pages": total_pages,
                 },
             )
+            if len("\n".join(texts).strip()) >= 200:
+                break
     combined = "\n".join(texts).strip()
     if len(combined) >= 40:
         return combined
@@ -552,8 +564,8 @@ def extract_transactions_from_pdf(
         for page_index, page in enumerate(pdf.pages, start=1):
             table = page.extract_table()
             if not table:
-                text = page.extract_text() or ""
-                if len(text.strip()) < 20:
+                text = extract_page_text(page)
+                if len(text.strip()) < 40:
                     text = text + "\n" + ocr_text_from_page(page)
                 parsed = parse_transactions_from_text(text, fallback_year=fallback_year)
                 if not parsed.empty:
