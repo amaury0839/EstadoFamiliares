@@ -9,6 +9,7 @@ Sugerencias rápidas:
 """
 
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import importlib.util
@@ -157,6 +158,59 @@ def guess_doc_type(text: str, filename: str) -> str:
     return "banco"
 
 
+def gemini_ocr_text_from_pdf(path: str, api_key: str, model: str) -> str:
+    if not api_key:
+        return ""
+    with open(path, "rb") as handle:
+        encoded = base64.b64encode(handle.read()).decode("utf-8")
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "Extrae el texto legible del PDF (facturas o estados de cuenta). "
+                            "Devuelve solo el texto sin markdown ni etiquetas."
+                        )
+                    },
+                    {
+                        "inline_data": {
+                            "mime_type": "application/pdf",
+                            "data": encoded,
+                        }
+                    },
+                ],
+            }
+        ]
+    }
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = response.read().decode("utf-8")
+    except urllib.error.URLError:
+        return ""
+    try:
+        content = json.loads(body)["candidates"][0]["content"]["parts"]
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        return ""
+    text_parts = [part.get("text", "") for part in content if isinstance(part, dict)]
+    return "\n".join(part for part in text_parts if part).strip()
+
+
+def extract_text_from_pdf(path: str, gemini_api_key: Optional[str] = None, gemini_model: str = "gemini-1.5-flash") -> str:
+    with pdfplumber.open(path) as pdf:
+        text = "\n".join(page.extract_text() or "" for page in pdf.pages[:2])
+    if text and len(text.strip()) >= 40:
+        return text
+    gemini_text = gemini_ocr_text_from_pdf(path, gemini_api_key or "", gemini_model)
+    return gemini_text or text
 def ocr_text_from_page(page: pdfplumber.page.Page) -> str:
     if pytesseract is None:
         return ""
@@ -555,6 +609,8 @@ def process_folder(
     use_ai: bool = False,
     openai_model: str = "gpt-4o-mini",
     openai_api_key: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = "gemini-1.5-flash",
 ) -> Tuple[pd.DataFrame, List[DocumentMeta], List[Dict[str, str]], List[Dict[str, str]]]:
     metas = []
     logs = []
@@ -569,7 +625,11 @@ def process_folder(
                 continue
             text = ""
             if ext == ".pdf":
-                text = extract_text_from_pdf(path)
+                text = extract_text_from_pdf(
+                    path,
+                    gemini_api_key=gemini_api_key,
+                    gemini_model=gemini_model,
+                )
             meta = detect_metadata(text, filename, path)
             metas.append(meta)
             try:
@@ -720,6 +780,16 @@ def main() -> None:
         default="gpt-4o-mini",
         help="Modelo OpenAI para clasificación IA.",
     )
+    parser.add_argument(
+        "--gemini-model",
+        default="gemini-1.5-flash",
+        help="Modelo Gemini para OCR.",
+    )
+    parser.add_argument(
+        "--gemini-api-key",
+        default=os.getenv("GEMINI_API_KEY", ""),
+        help="API key Gemini (o usa GEMINI_API_KEY).",
+    )
     args = parser.parse_args()
     if not args.input_dir:
         parser.print_help()
@@ -730,6 +800,8 @@ def main() -> None:
         use_ai=args.use_ai,
         openai_model=args.openai_model,
         openai_api_key=os.getenv("OPENAI_API_KEY"),
+        gemini_api_key=args.gemini_api_key or None,
+        gemini_model=args.gemini_model,
     )
 
 

@@ -45,10 +45,9 @@ st.set_page_config(page_title="Estado Financiero Familiar", layout="wide")
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
 
-with st.sidebar:
-    render_login()
-
 if not st.session_state["authenticated"]:
+    with st.sidebar:
+        render_login()
     st.title("Estado Financiero Familiar")
     st.info("Inicia sesión para acceder a la consola financiera.")
     st.stop()
@@ -71,6 +70,11 @@ with st.sidebar:
     default_key = os.getenv("OPENAI_API_KEY", "")
     api_key = st.text_input("OPENAI_API_KEY", value=default_key, type="password")
     model = st.text_input("Modelo OpenAI", value="gpt-4o-mini")
+    st.divider()
+    st.subheader("OCR con Gemini")
+    gemini_default = os.getenv("GEMINI_API_KEY", "")
+    gemini_api_key = st.text_input("GEMINI_API_KEY", value=gemini_default, type="password")
+    gemini_model = st.text_input("Modelo Gemini", value="gemini-1.5-flash")
 
 uploaded_files = st.file_uploader(
     "Archivos financieros (PDF, CSV, XLS, XLSX)",
@@ -105,6 +109,8 @@ if uploaded_files:
                 use_ai=use_ai,
                 openai_model=model,
                 openai_api_key=api_key if use_ai else None,
+                gemini_api_key=gemini_api_key or None,
+                gemini_model=gemini_model,
             )
             outputs = build_outputs(transactions, metas)
             summary = generate_summary(transactions)
