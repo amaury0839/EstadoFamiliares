@@ -11,6 +11,7 @@ Sugerencias rápidas:
 import argparse
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -23,6 +24,12 @@ from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import pdfplumber
+
+_pytesseract_spec = importlib.util.find_spec("pytesseract")
+if _pytesseract_spec:
+    import pytesseract
+else:  # pragma: no cover - optional dependency
+    pytesseract = None
 
 
 BASE_CURRENCY = "USD"
@@ -126,6 +133,19 @@ def normalize_amount(value: str) -> Optional[float]:
         return None
 
 
+def infer_year_from_meta(meta: "DocumentMeta") -> Optional[int]:
+    if meta.statement_date:
+        try:
+            return dt.date.fromisoformat(meta.statement_date).year
+        except ValueError:
+            return None
+    if meta.period:
+        match = re.search(r"(\\d{4})", meta.period)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def guess_doc_type(text: str, filename: str) -> str:
     lower = (text or "").lower() + " " + filename.lower()
     if "tarjeta" in lower or "credit card" in lower:
@@ -137,9 +157,25 @@ def guess_doc_type(text: str, filename: str) -> str:
     return "banco"
 
 
+def ocr_text_from_page(page: pdfplumber.page.Page) -> str:
+    if pytesseract is None:
+        return ""
+    try:
+        image = page.to_image(resolution=300).original
+        return pytesseract.image_to_string(image, lang="spa+eng")
+    except Exception:
+        return ""
+
+
 def extract_text_from_pdf(path: str) -> str:
+    texts = []
     with pdfplumber.open(path) as pdf:
-        return "\n".join(page.extract_text() or "" for page in pdf.pages[:2])
+        for page in pdf.pages[:2]:
+            text = page.extract_text() or ""
+            if len(text.strip()) < 20:
+                text = text + "\n" + ocr_text_from_page(page)
+            texts.append(text)
+    return "\n".join(texts)
 
 
 def detect_metadata(text: str, filename: str, path: str) -> DocumentMeta:
@@ -240,15 +276,53 @@ def extract_transactions_from_df(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def extract_transactions_from_pdf(path: str) -> pd.DataFrame:
+def parse_transactions_from_text(text: str, fallback_year: Optional[int] = None) -> pd.DataFrame:
+    if not text:
+        return pd.DataFrame()
+    rows = []
+    line_pattern = re.compile(
+        r"(?P<date>\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\s+(?P<desc>.+?)\s+(?P<amount>\(?-?[\d,]+(?:\.\d{2})?\)?)$"
+    )
+    for raw_line in text.splitlines():
+        line = " ".join(raw_line.split())
+        match = line_pattern.search(line)
+        if not match:
+            continue
+        raw_date = match.group("date")
+        if fallback_year and re.fullmatch(r"\d{1,2}[/-]\d{1,2}", raw_date):
+            raw_date = f"{raw_date}/{fallback_year}"
+        date_val = normalize_date(raw_date)
+        if not date_val:
+            continue
+        description = match.group("desc").strip("- ")
+        raw_amount = match.group("amount").replace("(", "-").replace(")", "")
+        amount = normalize_amount(raw_amount)
+        if description and amount is not None:
+            rows.append({
+                "fecha": date_val,
+                "descripcion": description,
+                "monto": amount,
+            })
+    return pd.DataFrame(rows)
+
+
+def extract_transactions_from_pdf(path: str, fallback_year: Optional[int] = None) -> pd.DataFrame:
     rows = []
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages:
             table = page.extract_table()
             if not table:
+                text = page.extract_text() or ""
+                if len(text.strip()) < 20:
+                    text = text + "\n" + ocr_text_from_page(page)
+                parsed = parse_transactions_from_text(text, fallback_year=fallback_year)
+                if not parsed.empty:
+                    rows.append(parsed)
                 continue
             df = pd.DataFrame(table[1:], columns=table[0])
-            rows.append(extract_transactions_from_df(df))
+            extracted = extract_transactions_from_df(df)
+            if not extracted.empty:
+                rows.append(extracted)
     if not rows:
         return pd.DataFrame()
     return pd.concat(rows, ignore_index=True)
@@ -500,7 +574,8 @@ def process_folder(
             metas.append(meta)
             try:
                 if ext == ".pdf":
-                    df = extract_transactions_from_pdf(path)
+                    fallback_year = infer_year_from_meta(meta)
+                    df = extract_transactions_from_pdf(path, fallback_year=fallback_year)
                 else:
                     df = extract_transactions_from_df(read_table_file(path))
                 if not df.empty:
