@@ -1,0 +1,85 @@
+import os
+import tempfile
+from pathlib import Path
+
+import streamlit as st
+
+from estado_financiero import process_folder
+
+
+ALLOWED_EXTENSIONS = {".pdf", ".csv", ".xls", ".xlsx"}
+
+
+st.set_page_config(page_title="Estado Familias - UI", page_icon="📊", layout="centered")
+
+st.title("Estado financiero familiar")
+st.markdown(
+    "Carga tus documentos y genera un Excel consolidado con el resumen ejecutivo en minutos."
+)
+
+uploaded_files = st.file_uploader(
+    "Documentos PDF/CSV/XLSX",
+    type=["pdf", "csv", "xls", "xlsx"],
+    accept_multiple_files=True,
+)
+
+output_name = st.text_input("Nombre del archivo de salida", value="EstadoFinanciero.xlsx")
+
+if uploaded_files:
+    st.write("**Archivos cargados**")
+    for file in uploaded_files:
+        st.write(f"- {file.name}")
+
+if st.button("Generar estado financiero", type="primary"):
+    if not uploaded_files:
+        st.warning("Sube al menos un documento para continuar.")
+    else:
+        sanitized_name = output_name.strip() or "EstadoFinanciero.xlsx"
+        if not sanitized_name.lower().endswith(".xlsx"):
+            sanitized_name = f"{sanitized_name}.xlsx"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            seen_names = set()
+            for file in uploaded_files:
+                original = Path(file.name)
+                suffix = original.suffix.lower()
+                if suffix not in ALLOWED_EXTENSIONS:
+                    continue
+                candidate = original.name
+                index = 1
+                while candidate in seen_names:
+                    candidate = f"{original.stem}_{index}{original.suffix}"
+                    index += 1
+                seen_names.add(candidate)
+                dest = tmp_path / candidate
+                dest.write_bytes(file.getbuffer())
+
+            output_path = tmp_path / sanitized_name
+            with st.spinner("Procesando documentos..."):
+                try:
+                    process_folder(str(tmp_path), str(output_path))
+                except Exception as exc:
+                    st.error(f"No se pudo generar el archivo: {exc}")
+                else:
+                    excel_bytes = output_path.read_bytes()
+                    summary_path = output_path.with_name(f"{output_path.stem}_Resumen.txt")
+                    summary_text = summary_path.read_text(encoding="utf-8")
+
+                    st.success("Estado financiero generado.")
+                    st.download_button(
+                        "Descargar Excel",
+                        data=excel_bytes,
+                        file_name=output_path.name,
+                        mime=(
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                        ),
+                    )
+                    st.download_button(
+                        "Descargar resumen",
+                        data=summary_text,
+                        file_name=summary_path.name,
+                        mime="text/plain",
+                    )
+                    st.text_area("Resumen ejecutivo", value=summary_text, height=220)
+
+st.caption("Consejo: incluye PDFs y tablas exportadas del banco para mayor precisión.")
