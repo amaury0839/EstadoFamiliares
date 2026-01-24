@@ -226,6 +226,8 @@ def extract_text_from_pdf(
             if len(text.strip()) < 20:
                 text = text + "\n" + ocr_text_from_page(page)
             texts.append(text)
+    combined = "\n".join(texts)
+    if combined and len(combined.strip()) >= 40:
     combined = "\n".join(texts).strip()
     if combined and len(combined) >= 40:
         return combined
