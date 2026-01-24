@@ -35,6 +35,24 @@ else:  # pragma: no cover - optional dependency
 
 BASE_CURRENCY = "USD"
 
+INSTITUTION_RE = re.compile(
+    r"(banco|bank|banamex|bbva|hsbc|scotiabank|citibanamex|santander)",
+    re.IGNORECASE,
+)
+LAST4_RE = re.compile(r"(\*\*\*\*|\b)(\d{4})\b")
+CURRENCY_RE = re.compile(r"\b(USD|MXN|EUR)\b")
+DATE_RANGE_RE = re.compile(
+    r"(\d{1,2}/\d{1,2}/\d{4})\s*(-|al)\s*(\d{1,2}/\d{1,2}/\d{4})"
+)
+STATEMENT_DATE_RE = re.compile(r"(fecha de corte|statement date)[:\s]*([\d/\-]+)", re.IGNORECASE)
+DUE_DATE_RE = re.compile(r"(fecha de pago|payment due)[:\s]*([\d/\-]+)", re.IGNORECASE)
+HOLDER_RE = re.compile(r"titular[:\s]*([A-Za-zÁÉÍÓÚÑ\s]+)", re.IGNORECASE)
+LINE_TRANSACTION_RE = re.compile(
+    r"(?P<date>\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\s+"
+    r"(?P<desc>.+?)\s+"
+    r"(?P<amount>\(?-?[\d,]+(?:\.\d{2})?\)?)$"
+)
+
 CATEGORY_CATALOG = [
     ("Ingresos", "Salario"),
     ("Ingresos", "Bonos"),
@@ -141,7 +159,7 @@ def infer_year_from_meta(meta: "DocumentMeta") -> Optional[int]:
         except ValueError:
             return None
     if meta.period:
-        match = re.search(r"(\\d{4})", meta.period)
+        match = re.search(r"(\d{4})", meta.period)
         if match:
             return int(match.group(1))
     return None
@@ -226,10 +244,8 @@ def extract_text_from_pdf(
             if len(text.strip()) < 20:
                 text = text + "\n" + ocr_text_from_page(page)
             texts.append(text)
-    combined = "\n".join(texts)
-    if combined and len(combined.strip()) >= 40:
     combined = "\n".join(texts).strip()
-    if combined and len(combined) >= 40:
+    if len(combined) >= 40:
         return combined
     gemini_text = gemini_ocr_text_from_pdf(path, gemini_api_key or "", gemini_model)
     return gemini_text or combined
@@ -248,25 +264,25 @@ def detect_metadata(text: str, filename: str, path: str) -> DocumentMeta:
     hash_value = file_hash(path)
 
     if text:
-        institution_match = re.search(r"(banco|bank|banamex|bbva|hsbc|scotiabank|citibanamex|santander)", text, re.IGNORECASE)
+        institution_match = INSTITUTION_RE.search(text)
         if institution_match:
             institution = institution_match.group(0)
-        last4_match = re.search(r"(\*\*\*\*|\b)(\d{4})\b", text)
+        last4_match = LAST4_RE.search(text)
         if last4_match:
             last4 = last4_match.group(2)
-        currency_match = re.search(r"\b(USD|MXN|EUR)\b", text)
+        currency_match = CURRENCY_RE.search(text)
         if currency_match:
             currency = currency_match.group(1)
-        period_match = re.search(r"(\d{1,2}/\d{1,2}/\d{4})\s*(-|al)\s*(\d{1,2}/\d{1,2}/\d{4})", text)
+        period_match = DATE_RANGE_RE.search(text)
         if period_match:
             period = f"{normalize_date(period_match.group(1))} a {normalize_date(period_match.group(3))}"
-        statement_match = re.search(r"(fecha de corte|statement date)[:\s]*([\d/\-]+)", text, re.IGNORECASE)
+        statement_match = STATEMENT_DATE_RE.search(text)
         if statement_match:
             statement_date = normalize_date(statement_match.group(2))
-        due_match = re.search(r"(fecha de pago|payment due)[:\s]*([\d/\-]+)", text, re.IGNORECASE)
+        due_match = DUE_DATE_RE.search(text)
         if due_match:
             due_date = normalize_date(due_match.group(2))
-        holder_match = re.search(r"titular[:\s]*([A-Za-zÁÉÍÓÚÑ\s]+)", text, re.IGNORECASE)
+        holder_match = HOLDER_RE.search(text)
         if holder_match:
             holder = holder_match.group(1).strip()
 
@@ -337,12 +353,9 @@ def parse_transactions_from_text(text: str, fallback_year: Optional[int] = None)
     if not text:
         return pd.DataFrame()
     rows = []
-    line_pattern = re.compile(
-        r"(?P<date>\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\s+(?P<desc>.+?)\s+(?P<amount>\(?-?[\d,]+(?:\.\d{2})?\)?)$"
-    )
     for raw_line in text.splitlines():
         line = " ".join(raw_line.split())
-        match = line_pattern.search(line)
+        match = LINE_TRANSACTION_RE.search(line)
         if not match:
             continue
         raw_date = match.group("date")
@@ -538,9 +551,10 @@ def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict
             "monto_base",
         ])
 
+    transactions = transactions.copy()
     transactions["fecha"] = transactions["fecha"].astype(str)
     transactions["mes"] = transactions["fecha"].str.slice(0, 7)
-    pnl = transactions[(transactions["es_transferencia_interna"] == False)]
+    pnl = transactions[~transactions["es_transferencia_interna"]]
     pnl = pnl.groupby(["mes", "titular", "categoria"], dropna=False)["monto_base"].sum().reset_index()
 
     cashflow = transactions.groupby(["mes", "titular"], dropna=False)["monto_base"].sum().reset_index()
@@ -574,6 +588,7 @@ def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict
 def generate_summary(transactions: pd.DataFrame) -> str:
     if transactions.empty:
         return "No se encontraron transacciones para generar el resumen ejecutivo."
+    transactions = transactions.copy()
     transactions["fecha"] = pd.to_datetime(transactions["fecha"])
     last_month = transactions["fecha"].max().to_period("M")
     ytd = transactions["fecha"].dt.year == transactions["fecha"].max().year
