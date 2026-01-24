@@ -1,4 +1,4 @@
-"""Estado Financiero Familiar.
+"""App de control financiero de la Familia Angeles Delgado.
 
 Este archivo es el motor de procesamiento (CLI). Para usar la interfaz web,
 configura la app con app_ui.py o ui_app.py como archivo principal.
@@ -889,8 +889,11 @@ def running_in_streamlit() -> bool:
 def render_streamlit_notice() -> None:
     import streamlit as st
 
-    st.set_page_config(page_title="Estado Financiero Familiar", layout="centered")
-    st.title("Estado Financiero Familiar")
+    st.set_page_config(
+        page_title="App de control financiero - Familia Angeles Delgado",
+        layout="centered",
+    )
+    st.title("App de control financiero de la Familia Angeles Delgado")
     st.warning(
         "Este archivo es el motor de procesamiento (CLI). Para usar la interfaz web, "
         "configura la app con `app_ui.py` o `ui_app.py` como archivo principal."
@@ -910,7 +913,9 @@ def main() -> None:
         render_streamlit_notice()
         return
 
-    parser = argparse.ArgumentParser(description="Consolidar estado financiero familiar.")
+    parser = argparse.ArgumentParser(
+        description="Consolidar el control financiero familiar.",
+    )
     parser.add_argument("input_dir", nargs="?", help="Carpeta con documentos PDF/CSV/XLSX")
     parser.add_argument(
         "--output",

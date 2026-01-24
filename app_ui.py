@@ -40,7 +40,10 @@ def hash_uploaded_files(uploaded_files: List) -> Dict[str, List[str]]:
     return hashes
 
 
-st.set_page_config(page_title="Estado Financiero Familiar", layout="wide")
+st.set_page_config(
+    page_title="App de control financiero - Familia Angeles Delgado",
+    layout="wide",
+)
 
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
@@ -48,11 +51,11 @@ if "authenticated" not in st.session_state:
 if not st.session_state["authenticated"]:
     with st.sidebar:
         render_login()
-    st.title("Estado Financiero Familiar")
+    st.title("App de control financiero de la Familia Angeles Delgado")
     st.info("Inicia sesión para acceder a la consola financiera.")
     st.stop()
 
-st.title("Estado Financiero Familiar")
+st.title("App de control financiero de la Familia Angeles Delgado")
 st.markdown(
     """
     <div style="padding: 1rem; border-radius: 12px; background: #f6fbff; border: 1px solid #d6e4ff;">
