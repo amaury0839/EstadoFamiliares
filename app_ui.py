@@ -5,7 +5,14 @@ from typing import Dict, List
 import pandas as pd
 import streamlit as st
 
-from estado_financiero import build_outputs, file_hash, generate_summary, process_folder
+from estado_financiero import (
+    build_outputs,
+    file_hash,
+    generate_summary,
+    load_history,
+    process_folder,
+    save_history,
+)
 
 
 DEFAULT_USERNAME = "aangeles"
@@ -79,6 +86,10 @@ with st.sidebar:
     gemini_default = os.getenv("GEMINI_API_KEY", "")
     gemini_api_key = st.text_input("GEMINI_API_KEY", value=gemini_default, type="password")
     gemini_model = st.text_input("Modelo Gemini", value="gemini-1.5-flash")
+    st.divider()
+    st.subheader("Histórico")
+    guardar_historico = st.toggle("Guardar en histórico", value=True)
+    mostrar_historico = st.toggle("Mostrar histórico", value=True)
 
 uploaded_files = st.file_uploader(
     "Archivos financieros (PDF, CSV, XLS, XLSX)",
@@ -215,6 +226,14 @@ if uploaded_files:
                 st.subheader("Errores")
                 st.dataframe(pd.DataFrame(logs), use_container_width=True)
 
+            if guardar_historico:
+                historico = save_history(transactions, metas)
+                st.success(
+                    "Histórico actualizado: "
+                    f"{historico['transacciones']} transacciones, "
+                    f"{historico['documentos']} documentos."
+                )
+
             with open(output_path, "rb") as handle:
                 st.download_button(
                     "Descargar Excel",
@@ -223,3 +242,41 @@ if uploaded_files:
                 )
 else:
     st.info("Carga al menos un archivo para comenzar.")
+
+if mostrar_historico:
+    st.divider()
+    st.header("Consulta del histórico")
+    historico_df = load_history()
+    if historico_df.empty:
+        st.info("No hay histórico disponible aún.")
+    else:
+        historico_df["fecha"] = pd.to_datetime(historico_df["fecha"], errors="coerce")
+        min_date = historico_df["fecha"].min()
+        max_date = historico_df["fecha"].max()
+        if pd.isna(min_date) or pd.isna(max_date):
+            st.warning("No se pudo interpretar la fecha en el histórico.")
+            filtered = historico_df
+        else:
+            rango = st.date_input(
+                "Rango de fechas",
+                value=(min_date.date(), max_date.date()),
+                min_value=min_date.date(),
+                max_value=max_date.date(),
+            )
+            texto = st.text_input("Buscar descripción", value="")
+            categoria = st.selectbox(
+                "Filtrar por categoría",
+                options=["Todas"] + sorted(historico_df["categoria"].dropna().unique().tolist()),
+                index=0,
+            )
+            filtered = historico_df[
+                (historico_df["fecha"] >= pd.to_datetime(rango[0]))
+                & (historico_df["fecha"] <= pd.to_datetime(rango[1]))
+            ]
+            if texto:
+                filtered = filtered[
+                    filtered["descripcion"].str.contains(texto, case=False, na=False)
+                ]
+            if categoria != "Todas":
+                filtered = filtered[filtered["categoria"] == categoria]
+        st.dataframe(filtered, use_container_width=True)
