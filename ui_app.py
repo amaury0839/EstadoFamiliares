@@ -71,7 +71,7 @@ def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
 
 
 st.set_page_config(
-    page_title="App de control financiero - Familia Angeles Delgado",
+    page_title="App de control financiero - Finanzas Angeles Delgado",
     page_icon="📊",
     layout="centered",
 )
@@ -81,11 +81,11 @@ if "authenticated" not in st.session_state:
 
 if not st.session_state["authenticated"]:
     render_login()
-    st.title("App de control financiero de la Familia Angeles Delgado")
+    st.title("App de control financiero de Finanzas Angeles Delgado")
     st.info("Inicia sesión para cargar tus documentos y generar el estado financiero.")
     st.stop()
 
-st.title("App de control financiero de la Familia Angeles Delgado")
+st.title("App de control financiero de Finanzas Angeles Delgado")
 st.markdown(
     """
     <div style="padding: 1rem; border-radius: 12px; background: #f5f7ff; border: 1px solid #e3e8ff;">

@@ -1,4 +1,4 @@
-"""App de control financiero de la Familia Angeles Delgado.
+"""App de control financiero de Finanzas Angeles Delgado.
 
 Este archivo es el motor de procesamiento (CLI). Para usar la interfaz web,
 configura la app con app_ui.py o ui_app.py como archivo principal.
@@ -890,10 +890,10 @@ def render_streamlit_notice() -> None:
     import streamlit as st
 
     st.set_page_config(
-        page_title="App de control financiero - Familia Angeles Delgado",
+        page_title="App de control financiero - Finanzas Angeles Delgado",
         layout="centered",
     )
-    st.title("App de control financiero de la Familia Angeles Delgado")
+    st.title("App de control financiero de Finanzas Angeles Delgado")
     st.warning(
         "Este archivo es el motor de procesamiento (CLI). Para usar la interfaz web, "
         "configura la app con `app_ui.py` o `ui_app.py` como archivo principal."
