@@ -66,7 +66,8 @@ st.write("Carga archivos PDF/CSV/XLSX para generar el consolidado y detectar dup
 
 with st.sidebar:
     st.header("Configuración IA")
-    use_ai = st.toggle("Usar IA (OpenAI) para categorizar", value=False)
+    use_ai = st.toggle("Usar IA para categorizar", value=False)
+    ai_provider = st.selectbox("Proveedor IA", options=["OpenAI", "Gemini"], index=0)
     default_key = os.getenv("OPENAI_API_KEY", "")
     api_key = st.text_input("OPENAI_API_KEY", value=default_key, type="password")
     model = st.text_input("Modelo OpenAI", value="gpt-4o-mini")
@@ -107,6 +108,7 @@ if uploaded_files:
                 temp_dir,
                 output_path,
                 use_ai=use_ai,
+                ai_provider="gemini" if ai_provider == "Gemini" else "openai",
                 openai_model=model,
                 openai_api_key=api_key if use_ai else None,
                 gemini_api_key=gemini_api_key or None,

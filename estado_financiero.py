@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -44,7 +45,11 @@ CURRENCY_RE = re.compile(r"\b(USD|MXN|EUR)\b")
 DATE_RANGE_RE = re.compile(
     r"(\d{1,2}/\d{1,2}/\d{4})\s*(-|al)\s*(\d{1,2}/\d{1,2}/\d{4})"
 )
-STATEMENT_DATE_RE = re.compile(r"(fecha de corte|statement date)[:\s]*([\d/\-]+)", re.IGNORECASE)
+STATEMENT_DATE_RE = re.compile(
+    r"(fecha de corte|statement date|estado de cuenta al|estado de cuenta a|balance mes anterior)"
+    r"[:\s]*([\w\s/\-]+)",
+    re.IGNORECASE,
+)
 DUE_DATE_RE = re.compile(r"(fecha de pago|payment due)[:\s]*([\d/\-]+)", re.IGNORECASE)
 HOLDER_RE = re.compile(r"titular[:\s]*([A-Za-zÁÉÍÓÚÑ\s]+)", re.IGNORECASE)
 LINE_TRANSACTION_RE = re.compile(
@@ -122,6 +127,9 @@ def normalize_date(value: str) -> Optional[str]:
     value = str(value).strip()
     if not value:
         return None
+    spanish_date = parse_spanish_date(value)
+    if spanish_date:
+        return spanish_date
     for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d"):
         try:
             return dt.datetime.strptime(value, fmt).date().isoformat()
@@ -134,6 +142,48 @@ def normalize_date(value: str) -> Optional[str]:
     if pd.isna(parsed):
         return None
     return parsed.date().isoformat()
+
+
+def normalize_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    return normalized.lower().strip()
+
+
+def parse_spanish_date(value: str) -> Optional[str]:
+    if not value:
+        return None
+    match = re.search(
+        r"(\d{1,2})\s+de\s+([A-Za-zÁÉÍÓÚÑñ]+)\s+(?:de|del)?\s*(\d{4})",
+        value,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    day = int(match.group(1))
+    month_name = normalize_text(match.group(2))
+    year = int(match.group(3))
+    months = {
+        "enero": 1,
+        "febrero": 2,
+        "marzo": 3,
+        "abril": 4,
+        "mayo": 5,
+        "junio": 6,
+        "julio": 7,
+        "agosto": 8,
+        "septiembre": 9,
+        "setiembre": 9,
+        "octubre": 10,
+        "noviembre": 11,
+        "diciembre": 12,
+    }
+    month = months.get(month_name)
+    if not month:
+        return None
+    try:
+        return dt.date(year, month, day).isoformat()
+    except ValueError:
+        return None
 
 
 def normalize_amount(value: str) -> Optional[float]:
@@ -475,6 +525,76 @@ def ai_categorize_transaction(
     return category, subcategory, confidence, alternatives
 
 
+def gemini_categorize_transaction(
+    description: str,
+    amount: float,
+    api_key: str,
+    model: str,
+) -> Optional[Tuple[str, str, float, List[str]]]:
+    if not api_key:
+        return None
+    catalog_lines = [f"- {cat} / {subcat}" for cat, subcat in CATEGORY_CATALOG]
+    prompt = (
+        "Clasifica la transacción en categoria y subcategoria usando solo las opciones listadas. "
+        "Responde en JSON con campos: categoria, subcategoria, confianza (0-1), alternativas (lista)."
+        "\n\n"
+        f"Transaccion: '{description}' por monto {amount:.2f}.\n"
+        "Opciones disponibles:\n"
+        f"{chr(10).join(catalog_lines)}"
+    )
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": prompt}],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 200,
+        },
+    }
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            body = response.read().decode("utf-8")
+    except urllib.error.URLError:
+        return None
+    try:
+        parts = json.loads(body)["candidates"][0]["content"]["parts"]
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        return None
+    text = " ".join(part.get("text", "") for part in parts if isinstance(part, dict))
+    if not text:
+        return None
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match:
+        text = match.group(0)
+    try:
+        result = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    category = result.get("categoria")
+    subcategory = result.get("subcategoria")
+    if not category or not subcategory:
+        return None
+    confidence = result.get("confianza")
+    try:
+        confidence = float(confidence) if confidence is not None else 0.6
+    except (TypeError, ValueError):
+        confidence = 0.6
+    alternatives = result.get("alternativas") or []
+    if not isinstance(alternatives, list):
+        alternatives = []
+    return category, subcategory, confidence, alternatives
+
+
 def detect_duplicate_documents(metas: List[DocumentMeta]) -> Tuple[List[DocumentMeta], List[Dict[str, str]]]:
     seen = {}
     duplicates = []
@@ -625,6 +745,7 @@ def process_folder(
     input_dir: str,
     output_path: str,
     use_ai: bool = False,
+    ai_provider: str = "openai",
     openai_model: str = "gpt-4o-mini",
     openai_api_key: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
@@ -678,12 +799,20 @@ def process_folder(
             cache_key = (row["descripcion"], row["monto"])
             if cache_key in ai_cache:
                 return ai_cache[cache_key]
-            ai_result = ai_categorize_transaction(
-                row["descripcion"],
-                row["monto"],
-                openai_api_key or "",
-                openai_model,
-            )
+            if ai_provider == "gemini":
+                ai_result = gemini_categorize_transaction(
+                    row["descripcion"],
+                    row["monto"],
+                    gemini_api_key or "",
+                    gemini_model,
+                )
+            else:
+                ai_result = ai_categorize_transaction(
+                    row["descripcion"],
+                    row["monto"],
+                    openai_api_key or "",
+                    openai_model,
+                )
             if ai_result:
                 ai_cache[cache_key] = ai_result
                 return ai_result
@@ -791,7 +920,13 @@ def main() -> None:
     parser.add_argument(
         "--use-ai",
         action="store_true",
-        help="Usar IA (OpenAI) para categorizar transacciones con baja confianza.",
+        help="Usar IA (OpenAI o Gemini) para categorizar transacciones con baja confianza.",
+    )
+    parser.add_argument(
+        "--ai-provider",
+        choices=("openai", "gemini"),
+        default="openai",
+        help="Proveedor IA para categorizar transacciones (openai o gemini).",
     )
     parser.add_argument(
         "--openai-model",
@@ -816,6 +951,7 @@ def main() -> None:
         args.input_dir,
         args.output,
         use_ai=args.use_ai,
+        ai_provider=args.ai_provider,
         openai_model=args.openai_model,
         openai_api_key=os.getenv("OPENAI_API_KEY"),
         gemini_api_key=args.gemini_api_key or None,
