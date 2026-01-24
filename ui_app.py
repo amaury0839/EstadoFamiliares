@@ -1,3 +1,4 @@
+import os
 import tempfile
 from pathlib import Path
 
@@ -32,9 +33,8 @@ st.set_page_config(page_title="Estado Familias - UI", page_icon="📊", layout="
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
 
-render_login()
-
 if not st.session_state["authenticated"]:
+    render_login()
     st.title("Estado financiero familiar")
     st.info("Inicia sesión para cargar tus documentos y generar el estado financiero.")
     st.stop()
@@ -49,6 +49,12 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+with st.sidebar:
+    st.header("OCR con Gemini")
+    gemini_default = os.getenv("GEMINI_API_KEY", "")
+    gemini_api_key = st.text_input("GEMINI_API_KEY", value=gemini_default, type="password")
+    gemini_model = st.text_input("Modelo Gemini", value="gemini-1.5-flash")
 
 st.markdown("### ¿Cómo funciona?")
 col1, col2, col3 = st.columns(3)
@@ -97,7 +103,12 @@ if st.button("Generar estado financiero", type="primary"):
             output_path = tmp_path / sanitized_name
             with st.spinner("Procesando documentos..."):
                 try:
-                    process_folder(str(tmp_path), str(output_path))
+                    process_folder(
+                        str(tmp_path),
+                        str(output_path),
+                        gemini_api_key=gemini_api_key or None,
+                        gemini_model=gemini_model,
+                    )
                 except Exception as exc:
                     st.error(f"No se pudo generar el archivo: {exc}")
                 else:
