@@ -204,13 +204,6 @@ def gemini_ocr_text_from_pdf(path: str, api_key: str, model: str) -> str:
     return "\n".join(part for part in text_parts if part).strip()
 
 
-def extract_text_from_pdf(path: str, gemini_api_key: Optional[str] = None, gemini_model: str = "gemini-1.5-flash") -> str:
-    with pdfplumber.open(path) as pdf:
-        text = "\n".join(page.extract_text() or "" for page in pdf.pages[:2])
-    if text and len(text.strip()) >= 40:
-        return text
-    gemini_text = gemini_ocr_text_from_pdf(path, gemini_api_key or "", gemini_model)
-    return gemini_text or text
 def ocr_text_from_page(page: pdfplumber.page.Page) -> str:
     if pytesseract is None:
         return ""
@@ -221,7 +214,11 @@ def ocr_text_from_page(page: pdfplumber.page.Page) -> str:
         return ""
 
 
-def extract_text_from_pdf(path: str) -> str:
+def extract_text_from_pdf(
+    path: str,
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = "gemini-1.5-flash",
+) -> str:
     texts = []
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages[:2]:
@@ -229,7 +226,11 @@ def extract_text_from_pdf(path: str) -> str:
             if len(text.strip()) < 20:
                 text = text + "\n" + ocr_text_from_page(page)
             texts.append(text)
-    return "\n".join(texts)
+    combined = "\n".join(texts)
+    if combined and len(combined.strip()) >= 40:
+        return combined
+    gemini_text = gemini_ocr_text_from_pdf(path, gemini_api_key or "", gemini_model)
+    return gemini_text or combined
 
 
 def detect_metadata(text: str, filename: str, path: str) -> DocumentMeta:
