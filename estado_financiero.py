@@ -1,3 +1,13 @@
+"""Estado Financiero Familiar.
+
+Este archivo es el motor de procesamiento (CLI). Para usar la interfaz web,
+configura la app con app_ui.py o ui_app.py como archivo principal.
+
+Sugerencias rápidas:
+  - Streamlit Cloud → Main file path: app_ui.py
+  - CLI local → python estado_financiero.py <carpeta_documentos>
+"""
+
 import argparse
 import datetime as dt
 import hashlib
