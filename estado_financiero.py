@@ -228,6 +228,8 @@ def extract_text_from_pdf(
             texts.append(text)
     combined = "\n".join(texts)
     if combined and len(combined.strip()) >= 40:
+    combined = "\n".join(texts).strip()
+    if combined and len(combined) >= 40:
         return combined
     gemini_text = gemini_ocr_text_from_pdf(path, gemini_api_key or "", gemini_model)
     return gemini_text or combined
