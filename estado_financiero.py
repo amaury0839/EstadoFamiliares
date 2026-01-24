@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -581,9 +582,44 @@ def process_folder(
     return transactions, metas, duplicated_docs, logs
 
 
+def running_in_streamlit() -> bool:
+    streamlit_env_keys = {
+        "STREAMLIT_SERVER_PORT",
+        "STREAMLIT_SERVER_ADDRESS",
+        "STREAMLIT_SERVER_HEADLESS",
+        "STREAMLIT_SERVER_RUN_ON_SAVE",
+    }
+    if any(key in os.environ for key in streamlit_env_keys):
+        return True
+    return any(module.startswith("streamlit") for module in sys.modules)
+
+
+def render_streamlit_notice() -> None:
+    import streamlit as st
+
+    st.set_page_config(page_title="Estado Financiero Familiar", layout="centered")
+    st.title("Estado Financiero Familiar")
+    st.warning(
+        "Este archivo es el motor de procesamiento (CLI). Para usar la interfaz web, "
+        "configura la app con `app_ui.py` o `ui_app.py` como archivo principal."
+    )
+    st.markdown(
+        """
+        **Sugerencias rápidas**
+
+        - Streamlit Cloud → *Main file path*: `app_ui.py`
+        - CLI local → `python estado_financiero.py <carpeta_documentos>`
+        """
+    )
+
+
 def main() -> None:
+    if running_in_streamlit() and len(sys.argv) == 1:
+        render_streamlit_notice()
+        return
+
     parser = argparse.ArgumentParser(description="Consolidar estado financiero familiar.")
-    parser.add_argument("input_dir", help="Carpeta con documentos PDF/CSV/XLSX")
+    parser.add_argument("input_dir", nargs="?", help="Carpeta con documentos PDF/CSV/XLSX")
     parser.add_argument(
         "--output",
         default="EstadoFinanciero.xlsx",
@@ -600,6 +636,9 @@ def main() -> None:
         help="Modelo OpenAI para clasificación IA.",
     )
     args = parser.parse_args()
+    if not args.input_dir:
+        parser.print_help()
+        return
     process_folder(
         args.input_dir,
         args.output,
