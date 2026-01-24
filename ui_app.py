@@ -1,5 +1,8 @@
+import json
 import os
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import streamlit as st
@@ -26,6 +29,45 @@ def render_login() -> None:
             else:
                 st.session_state["authenticated"] = False
                 st.sidebar.error("Usuario o clave incorrectos.")
+
+
+def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
+    if not api_key:
+        return False, "Falta GEMINI_API_KEY."
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": "Responde con la palabra OK."}],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 10,
+        },
+    }
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            body = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return False, f"Error HTTP {exc.code}: {exc.reason}"
+    except urllib.error.URLError as exc:
+        return False, f"Error de conexión: {exc.reason}"
+    try:
+        parts = json.loads(body)["candidates"][0]["content"]["parts"]
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        return False, "Respuesta inesperada de la API."
+    text = " ".join(part.get("text", "") for part in parts if isinstance(part, dict)).strip()
+    if not text:
+        return False, "No se recibió texto en la respuesta."
+    return True, f"Respuesta: {text}"
 
 
 st.set_page_config(
@@ -59,6 +101,13 @@ with st.sidebar:
     gemini_default = os.getenv("GEMINI_API_KEY", "")
     gemini_api_key = st.text_input("GEMINI_API_KEY", value=gemini_default, type="password")
     gemini_model = st.text_input("Modelo Gemini", value="gemini-1.5-flash")
+    if st.button("Probar conexión con Gemini"):
+        with st.spinner("Probando conexión..."):
+            ok, message = test_gemini_connection(gemini_api_key, gemini_model)
+        if ok:
+            st.success(f"Conexión exitosa. {message}")
+        else:
+            st.error(message)
 
 st.markdown("### ¿Cómo funciona?")
 col1, col2, col3 = st.columns(3)
