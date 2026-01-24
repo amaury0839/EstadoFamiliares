@@ -396,6 +396,7 @@ def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict
             "monto_base",
         ])
 
+    transactions["fecha"] = transactions["fecha"].astype(str)
     transactions["mes"] = transactions["fecha"].str.slice(0, 7)
     pnl = transactions[(transactions["es_transferencia_interna"] == False)]
     pnl = pnl.groupby(["mes", "titular", "categoria"], dropna=False)["monto_base"].sum().reset_index()

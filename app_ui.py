@@ -71,14 +71,86 @@ if uploaded_files:
             st.subheader("Resumen ejecutivo")
             st.text(summary)
 
-            st.subheader("Transacciones")
-            st.dataframe(outputs["Transacciones"], use_container_width=True)
+            st.subheader("Estado financiero mensual")
+            transactions_df = outputs["Transacciones"].copy()
+            edited_outputs = outputs
+            if transactions_df.empty:
+                st.info("No hay transacciones disponibles para editar o graficar.")
+            else:
+                transactions_df["Eliminar"] = False
+                editable_transactions = st.data_editor(
+                    transactions_df,
+                    use_container_width=True,
+                    num_rows="dynamic",
+                    column_config={
+                        "Eliminar": st.column_config.CheckboxColumn(
+                            "Eliminar",
+                            help="Marca para excluir la transacción del análisis.",
+                        ),
+                    },
+                )
+
+                cleaned_transactions = editable_transactions.loc[
+                    ~editable_transactions["Eliminar"]
+                ].drop(columns=["Eliminar"])
+                cleaned_transactions["mes"] = cleaned_transactions["fecha"].astype(str).str.slice(0, 7)
+                edited_outputs = build_outputs(cleaned_transactions, metas)
+
+                meses = sorted(cleaned_transactions["mes"].dropna().unique())
+                if meses:
+                    mes_seleccionado = st.selectbox(
+                        "Mes de análisis",
+                        options=meses,
+                        index=len(meses) - 1,
+                    )
+                else:
+                    mes_seleccionado = None
+
+                if mes_seleccionado:
+                    mes_df = cleaned_transactions[cleaned_transactions["mes"] == mes_seleccionado]
+                    ingresos = mes_df.loc[mes_df["monto_base"] > 0, "monto_base"].sum()
+                    gastos = mes_df.loc[mes_df["monto_base"] < 0, "monto_base"].sum()
+                    neto = ingresos + gastos
+
+                    col1, col2, col3 = st.columns(3)
+                    col1.metric("Ingresos", f"{ingresos:,.2f}")
+                    col2.metric("Gastos", f"{gastos:,.2f}")
+                    col3.metric("Neto", f"{neto:,.2f}")
+
+                    st.markdown("**PnL por categoría**")
+                    pnl_mes = edited_outputs["PnL_Mensual"]
+                    pnl_mes = pnl_mes[pnl_mes["mes"] == mes_seleccionado]
+                    if pnl_mes.empty:
+                        st.info("Sin datos de PnL para el mes seleccionado.")
+                    else:
+                        pnl_chart = pnl_mes.groupby("categoria")["monto_base"].sum().sort_values()
+                        st.bar_chart(pnl_chart)
+
+                st.markdown("**Cashflow mensual**")
+                cashflow = edited_outputs["Cashflow_Mensual"].pivot_table(
+                    index="mes",
+                    values="monto_base",
+                    aggfunc="sum",
+                )
+                if cashflow.empty:
+                    st.info("Sin datos de cashflow.")
+                else:
+                    st.line_chart(cashflow)
+
+                st.subheader("Transacciones (editadas)")
+                st.dataframe(cleaned_transactions, use_container_width=True)
 
             st.subheader("PnL mensual")
-            st.dataframe(outputs["PnL_Mensual"], use_container_width=True)
+            st.dataframe(edited_outputs["PnL_Mensual"], use_container_width=True)
 
             st.subheader("Cashflow mensual")
-            st.dataframe(outputs["Cashflow_Mensual"], use_container_width=True)
+            st.dataframe(edited_outputs["Cashflow_Mensual"], use_container_width=True)
+
+            st.subheader("Balance general (mensual)")
+            st.dataframe(edited_outputs["Balance_Mensual"], use_container_width=True)
+
+            st.subheader("Transacciones pendientes de revisión")
+            st.dataframe(edited_outputs["PendientesRevision"], use_container_width=True)
 
             st.subheader("Documentos")
             documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
