@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 import pdfplumber
@@ -98,6 +98,13 @@ DEFAULT_MERCHANT_RULES = {
     "salary": ("Ingresos", "Salario", 0.9),
     "payroll": ("Ingresos", "Salario", 0.9),
 }
+
+ProgressCallback = Optional[Callable[[Dict[str, object]], None]]
+
+
+def notify_progress(callback: ProgressCallback, payload: Dict[str, object]) -> None:
+    if callback:
+        callback(payload)
 
 
 @dataclass
@@ -376,17 +383,35 @@ def extract_text_from_pdf(
     path: str,
     gemini_api_key: Optional[str] = None,
     gemini_model: str = "gemini-1.5-flash",
+    progress_callback: ProgressCallback = None,
 ) -> str:
     texts = []
     with pdfplumber.open(path) as pdf:
-        for page in pdf.pages[:2]:
+        total_pages = len(pdf.pages)
+        for page_index, page in enumerate(pdf.pages[:2], start=1):
             text = page.extract_text() or ""
             if len(text.strip()) < 20:
                 text = text + "\n" + ocr_text_from_page(page)
             texts.append(text)
+            notify_progress(
+                progress_callback,
+                {
+                    "event": "pdf_text_page",
+                    "path": path,
+                    "page": page_index,
+                    "total_pages": total_pages,
+                },
+            )
     combined = "\n".join(texts).strip()
     if len(combined) >= 40:
         return combined
+    notify_progress(
+        progress_callback,
+        {
+            "event": "pdf_text_gemini",
+            "path": path,
+        },
+    )
     gemini_text = gemini_ocr_text_from_pdf(path, gemini_api_key or "", gemini_model)
     return gemini_text or combined
 
@@ -516,10 +541,15 @@ def parse_transactions_from_text(text: str, fallback_year: Optional[int] = None)
     return pd.DataFrame(rows)
 
 
-def extract_transactions_from_pdf(path: str, fallback_year: Optional[int] = None) -> pd.DataFrame:
+def extract_transactions_from_pdf(
+    path: str,
+    fallback_year: Optional[int] = None,
+    progress_callback: ProgressCallback = None,
+) -> pd.DataFrame:
     rows = []
     with pdfplumber.open(path) as pdf:
-        for page in pdf.pages:
+        total_pages = len(pdf.pages)
+        for page_index, page in enumerate(pdf.pages, start=1):
             table = page.extract_table()
             if not table:
                 text = page.extract_text() or ""
@@ -528,11 +558,31 @@ def extract_transactions_from_pdf(path: str, fallback_year: Optional[int] = None
                 parsed = parse_transactions_from_text(text, fallback_year=fallback_year)
                 if not parsed.empty:
                     rows.append(parsed)
+                notify_progress(
+                    progress_callback,
+                    {
+                        "event": "pdf_transactions_page",
+                        "path": path,
+                        "page": page_index,
+                        "total_pages": total_pages,
+                        "rows": int(parsed.shape[0]) if not parsed.empty else 0,
+                    },
+                )
                 continue
             df = pd.DataFrame(table[1:], columns=table[0])
             extracted = extract_transactions_from_df(df)
             if not extracted.empty:
                 rows.append(extracted)
+            notify_progress(
+                progress_callback,
+                {
+                    "event": "pdf_transactions_page",
+                    "path": path,
+                    "page": page_index,
+                    "total_pages": total_pages,
+                    "rows": int(extracted.shape[0]) if not extracted.empty else 0,
+                },
+            )
     if not rows:
         return pd.DataFrame()
     return pd.concat(rows, ignore_index=True)
@@ -840,41 +890,83 @@ def process_folder(
     openai_api_key: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
     gemini_model: str = "gemini-1.5-flash",
+    progress_callback: ProgressCallback = None,
 ) -> Tuple[pd.DataFrame, List[DocumentMeta], List[Dict[str, str]], List[Dict[str, str]]]:
     metas = []
     logs = []
     all_transactions = []
+    supported_exts = (".pdf", ".csv", ".xls", ".xlsx")
+    candidate_files = []
     for root, _, files in os.walk(input_dir):
         for filename in files:
             if filename.startswith("."):
                 continue
             path = os.path.join(root, filename)
             ext = os.path.splitext(filename)[1].lower()
-            if ext not in (".pdf", ".csv", ".xls", ".xlsx"):
+            if ext not in supported_exts:
                 continue
-            text = ""
+            candidate_files.append((path, filename, ext))
+
+    total_files = len(candidate_files)
+    for index, (path, filename, ext) in enumerate(candidate_files, start=1):
+        notify_progress(
+            progress_callback,
+            {
+                "event": "file_start",
+                "path": path,
+                "filename": filename,
+                "index": index,
+                "total": total_files,
+                "ext": ext,
+            },
+        )
+        text = ""
+        if ext == ".pdf":
+            text = extract_text_from_pdf(
+                path,
+                gemini_api_key=gemini_api_key,
+                gemini_model=gemini_model,
+                progress_callback=progress_callback,
+            )
+        meta = detect_metadata(text, filename, path)
+        metas.append(meta)
+        try:
             if ext == ".pdf":
-                text = extract_text_from_pdf(
+                fallback_year = infer_year_from_meta(meta)
+                df = extract_transactions_from_pdf(
                     path,
-                    gemini_api_key=gemini_api_key,
-                    gemini_model=gemini_model,
+                    fallback_year=fallback_year,
+                    progress_callback=progress_callback,
                 )
-            meta = detect_metadata(text, filename, path)
-            metas.append(meta)
-            try:
-                if ext == ".pdf":
-                    fallback_year = infer_year_from_meta(meta)
-                    df = extract_transactions_from_pdf(path, fallback_year=fallback_year)
-                else:
-                    df = extract_transactions_from_df(read_table_file(path))
-                if not df.empty:
-                    df["documento"] = path
-                    df["cuenta"] = meta.product
-                    df["moneda"] = meta.currency or BASE_CURRENCY
-                    df["titular"] = meta.holder or "Desconocido"
-                    all_transactions.append(df)
-            except Exception as exc:
-                logs.append({"archivo": path, "error": str(exc)})
+            else:
+                df = extract_transactions_from_df(read_table_file(path))
+            if not df.empty:
+                df["documento"] = path
+                df["cuenta"] = meta.product
+                df["moneda"] = meta.currency or BASE_CURRENCY
+                df["titular"] = meta.holder or "Desconocido"
+                all_transactions.append(df)
+        except Exception as exc:
+            logs.append({"archivo": path, "error": str(exc)})
+            notify_progress(
+                progress_callback,
+                {
+                    "event": "file_error",
+                    "path": path,
+                    "filename": filename,
+                    "error": str(exc),
+                },
+            )
+        notify_progress(
+            progress_callback,
+            {
+                "event": "file_end",
+                "path": path,
+                "filename": filename,
+                "index": index,
+                "total": total_files,
+            },
+        )
 
     metas, duplicated_docs = detect_duplicate_documents(metas)
     transactions = pd.concat(all_transactions, ignore_index=True) if all_transactions else pd.DataFrame()

@@ -90,6 +90,7 @@ with st.sidebar:
     st.subheader("Histórico")
     guardar_historico = st.toggle("Guardar en histórico", value=True)
     mostrar_historico = st.toggle("Mostrar histórico", value=True)
+    mostrar_progreso_pdf = st.toggle("Mostrar lectura de PDF", value=True)
 
 uploaded_files = st.file_uploader(
     "Archivos financieros (PDF, CSV, XLS, XLSX)",
@@ -111,6 +112,64 @@ if uploaded_files:
         st.success("No se detectaron archivos duplicados en la carga.")
 
     if st.button("Procesar archivos"):
+        status = st.status("Procesando documentos...", expanded=True)
+        progress_bar = st.progress(0.0)
+        log_placeholder = st.empty()
+        logs_preview: List[str] = []
+        progress_state = {
+            "file_index": 0,
+            "total_files": max(len(uploaded_files), 1),
+            "page": 0,
+            "total_pages": 0,
+        }
+
+        def progress_callback(payload: Dict[str, object]) -> None:
+            event = payload.get("event")
+            if event == "file_start":
+                progress_state["file_index"] = int(payload.get("index") or 0)
+                progress_state["total_files"] = int(payload.get("total") or 1)
+                progress_state["page"] = 0
+                progress_state["total_pages"] = 0
+                logs_preview.append(
+                    f"📄 Leyendo {payload.get('filename')} ({progress_state['file_index']}/"
+                    f"{progress_state['total_files']})"
+                )
+            elif event == "pdf_text_page":
+                progress_state["page"] = int(payload.get("page") or 0)
+                progress_state["total_pages"] = int(payload.get("total_pages") or 0)
+                logs_preview.append(
+                    f"🔎 Texto página {progress_state['page']}/{progress_state['total_pages']}"
+                )
+            elif event == "pdf_text_gemini":
+                logs_preview.append("🤖 OCR Gemini en progreso")
+            elif event == "pdf_transactions_page":
+                progress_state["page"] = int(payload.get("page") or 0)
+                progress_state["total_pages"] = int(payload.get("total_pages") or 0)
+                rows = int(payload.get("rows") or 0)
+                logs_preview.append(
+                    f"✅ Transacciones página {progress_state['page']}/"
+                    f"{progress_state['total_pages']} (+{rows})"
+                )
+            elif event == "file_error":
+                logs_preview.append(f"⚠️ Error en {payload.get('filename')}: {payload.get('error')}")
+            elif event == "file_end":
+                logs_preview.append(f"✔️ Archivo terminado: {payload.get('filename')}")
+
+            total_files = max(progress_state["total_files"], 1)
+            if event == "file_end":
+                progress_value = (progress_state["file_index"]) / total_files
+            elif progress_state["total_pages"]:
+                progress_value = (
+                    (progress_state["file_index"] - 1)
+                    + (progress_state["page"] / progress_state["total_pages"])
+                ) / total_files
+            else:
+                progress_value = (progress_state["file_index"] - 1) / total_files
+
+            progress_bar.progress(min(max(progress_value, 0.0), 1.0))
+            if logs_preview:
+                log_placeholder.markdown("\n".join(logs_preview[-10:]))
+
         with tempfile.TemporaryDirectory() as temp_dir:
             for uploaded in uploaded_files:
                 target_path = os.path.join(temp_dir, uploaded.name)
@@ -127,7 +186,10 @@ if uploaded_files:
                 openai_api_key=api_key if use_ai else None,
                 gemini_api_key=gemini_api_key or None,
                 gemini_model=gemini_model,
+                progress_callback=progress_callback if mostrar_progreso_pdf else None,
             )
+            progress_bar.progress(1.0)
+            status.update(label="Procesamiento completado.", state="complete", expanded=False)
             outputs = build_outputs(transactions, metas)
             summary = generate_summary(transactions)
 
@@ -257,18 +319,40 @@ if mostrar_historico:
             st.warning("No se pudo interpretar la fecha en el histórico.")
             filtered = historico_df
         else:
-            rango = st.date_input(
-                "Rango de fechas",
-                value=(min_date.date(), max_date.date()),
-                min_value=min_date.date(),
-                max_value=max_date.date(),
-            )
-            texto = st.text_input("Buscar descripción", value="")
+            col_a, col_b = st.columns([2, 1])
+            with col_a:
+                rango = st.date_input(
+                    "Rango de fechas",
+                    value=(min_date.date(), max_date.date()),
+                    min_value=min_date.date(),
+                    max_value=max_date.date(),
+                )
+            with col_b:
+                texto = st.text_input("Buscar descripción", value="")
             categoria = st.selectbox(
                 "Filtrar por categoría",
                 options=["Todas"] + sorted(historico_df["categoria"].dropna().unique().tolist()),
                 index=0,
             )
+            with st.expander("Filtros avanzados", expanded=False):
+                cuentas = sorted(historico_df["cuenta"].dropna().unique().tolist())
+                monedas = sorted(historico_df["moneda"].dropna().unique().tolist())
+                tipos = sorted(historico_df["tipo"].dropna().unique().tolist())
+                cuentas_sel = st.multiselect("Cuenta / producto", options=cuentas)
+                monedas_sel = st.multiselect("Moneda", options=monedas)
+                tipos_sel = st.multiselect("Tipo", options=tipos)
+                excluir_duplicados = st.checkbox("Excluir duplicados", value=False)
+                if "monto" in historico_df.columns and not historico_df["monto"].dropna().empty:
+                    monto_min = float(historico_df["monto"].min())
+                    monto_max = float(historico_df["monto"].max())
+                    rango_monto = st.slider(
+                        "Rango de monto",
+                        min_value=monto_min,
+                        max_value=monto_max,
+                        value=(monto_min, monto_max),
+                    )
+                else:
+                    rango_monto = None
             filtered = historico_df[
                 (historico_df["fecha"] >= pd.to_datetime(rango[0]))
                 & (historico_df["fecha"] <= pd.to_datetime(rango[1]))
@@ -279,4 +363,21 @@ if mostrar_historico:
                 ]
             if categoria != "Todas":
                 filtered = filtered[filtered["categoria"] == categoria]
+            if cuentas_sel:
+                filtered = filtered[filtered["cuenta"].isin(cuentas_sel)]
+            if monedas_sel:
+                filtered = filtered[filtered["moneda"].isin(monedas_sel)]
+            if tipos_sel:
+                filtered = filtered[filtered["tipo"].isin(tipos_sel)]
+            if rango_monto:
+                filtered = filtered[
+                    (filtered["monto"] >= rango_monto[0])
+                    & (filtered["monto"] <= rango_monto[1])
+                ]
+            if excluir_duplicados and "es_duplicado" in filtered.columns:
+                filtered = filtered[~filtered["es_duplicado"]]
+        st.caption(
+            f"Transacciones encontradas: {filtered.shape[0]} | "
+            f"Neto: {filtered['monto'].sum():,.2f}"
+        )
         st.dataframe(filtered, use_container_width=True)
