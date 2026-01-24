@@ -1,11 +1,20 @@
 import os
+import sqlite3
 import tempfile
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
 
 from estado_financiero import build_outputs, file_hash, generate_summary, process_folder
+from google_drive_sync import (
+    DriveConfig,
+    download_file,
+    find_file_in_folder,
+    get_drive_service,
+    resolve_folder_id,
+    upload_file,
+)
 
 
 DEFAULT_USERNAME = "aangeles"
@@ -38,6 +47,49 @@ def hash_uploaded_files(uploaded_files: List) -> Dict[str, List[str]]:
         digest = file_hash(temp_path)
         hashes.setdefault(digest, []).append(uploaded.name)
     return hashes
+
+
+def build_drive_config() -> DriveConfig:
+    return DriveConfig(
+        folder_id=os.getenv("GOOGLE_DRIVE_FOLDER_ID") or None,
+        folder_name=os.getenv("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
+        db_name=os.getenv("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
+    )
+
+
+def create_sqlite_db(
+    db_path: str,
+    outputs: Dict[str, pd.DataFrame],
+    metas: List,
+    duplicated_docs: List[Dict[str, str]],
+    logs: List[Dict[str, str]],
+) -> None:
+    documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
+    with sqlite3.connect(db_path) as conn:
+        outputs["Transacciones"].to_sql("transacciones", conn, if_exists="replace", index=False)
+        outputs["PnL_Mensual"].to_sql("pnl_mensual", conn, if_exists="replace", index=False)
+        outputs["Cashflow_Mensual"].to_sql(
+            "cashflow_mensual", conn, if_exists="replace", index=False
+        )
+        outputs["Balance_Mensual"].to_sql("balance_mensual", conn, if_exists="replace", index=False)
+        outputs["PendientesRevision"].to_sql(
+            "pendientes_revision", conn, if_exists="replace", index=False
+        )
+        documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
+        pd.DataFrame(duplicated_docs).to_sql(
+            "documentos_duplicados", conn, if_exists="replace", index=False
+        )
+        pd.DataFrame(logs).to_sql("logs", conn, if_exists="replace", index=False)
+
+
+def get_drive_service_and_folder(config: DriveConfig) -> tuple[Optional[object], Optional[str], str]:
+    service, error = get_drive_service()
+    if error:
+        return None, error, ""
+    folder_id, error = resolve_folder_id(service, config)
+    if error:
+        return None, error, ""
+    return service, None, folder_id or ""
 
 
 st.set_page_config(
@@ -79,6 +131,48 @@ with st.sidebar:
     gemini_default = os.getenv("GEMINI_API_KEY", "")
     gemini_api_key = st.text_input("GEMINI_API_KEY", value=gemini_default, type="password")
     gemini_model = st.text_input("Modelo Gemini", value="gemini-1.5-flash")
+    st.divider()
+    st.header("Google Drive")
+    drive_enabled = st.toggle(
+        "Sincronizar base de datos",
+        value=os.getenv("GOOGLE_DRIVE_SYNC", "0") == "1",
+    )
+    drive_config = build_drive_config()
+    drive_folder_id = st.text_input(
+        "GOOGLE_DRIVE_FOLDER_ID",
+        value=drive_config.folder_id or "",
+        help="Opcional si ya existe la carpeta en Drive.",
+    )
+    drive_db_name = st.text_input("Nombre de la BD", value=drive_config.db_name)
+    drive_status_placeholder = st.empty()
+
+drive_config = DriveConfig(
+    folder_id=drive_folder_id or None,
+    folder_name=drive_config.folder_name,
+    db_name=drive_db_name.strip() or drive_config.db_name,
+)
+local_db_path = os.path.join(tempfile.gettempdir(), drive_config.db_name)
+
+if drive_enabled and "drive_db_ready" not in st.session_state:
+    with st.spinner("Conectando con Google Drive..."):
+        service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+        if error:
+            drive_status_placeholder.warning(error)
+        else:
+            st.session_state["drive_folder_id"] = resolved_folder_id
+            st.session_state["drive_ready"] = True
+            file_id = find_file_in_folder(service, resolved_folder_id, drive_config.db_name)
+            if file_id:
+                ok, download_error = download_file(service, file_id, local_db_path)
+                if ok:
+                    drive_status_placeholder.success("BD descargada desde Google Drive.")
+                else:
+                    drive_status_placeholder.warning(download_error or "No se pudo descargar la BD.")
+            else:
+                drive_status_placeholder.info("No hay BD en Drive. Se creará una nueva.")
+            st.session_state["drive_db_ready"] = True
+elif not drive_enabled:
+    st.session_state.pop("drive_db_ready", None)
 
 uploaded_files = st.file_uploader(
     "Archivos financieros (PDF, CSV, XLS, XLSX)",
@@ -122,6 +216,23 @@ if uploaded_files:
 
             st.subheader("Resumen ejecutivo")
             st.text(summary)
+
+            if drive_enabled and st.session_state.get("drive_ready"):
+                create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
+                service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+                if error:
+                    st.warning(f"No se pudo conectar a Drive: {error}")
+                else:
+                    ok, upload_error = upload_file(
+                        service,
+                        resolved_folder_id,
+                        drive_config.db_name,
+                        local_db_path,
+                    )
+                    if ok:
+                        st.success("BD guardada en Google Drive.")
+                    elif upload_error:
+                        st.warning(upload_error)
 
             st.subheader("Estado financiero mensual")
             transactions_df = outputs["Transacciones"].copy()
@@ -221,5 +332,12 @@ if uploaded_files:
                     data=handle.read(),
                     file_name="EstadoFinanciero.xlsx",
                 )
+            if drive_enabled and os.path.exists(local_db_path):
+                with open(local_db_path, "rb") as handle:
+                    st.download_button(
+                        "Descargar BD (SQLite)",
+                        data=handle.read(),
+                        file_name=drive_config.db_name,
+                    )
 else:
     st.info("Carga al menos un archivo para comenzar.")
