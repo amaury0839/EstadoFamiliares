@@ -1,0 +1,503 @@
+import argparse
+import datetime as dt
+import hashlib
+import os
+import re
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
+import pdfplumber
+
+
+BASE_CURRENCY = "USD"
+
+CATEGORY_CATALOG = [
+    ("Ingresos", "Salario"),
+    ("Ingresos", "Bonos"),
+    ("Ingresos", "Intereses"),
+    ("Ingresos", "Otros"),
+    ("Vivienda", "Renta"),
+    ("Vivienda", "Hipoteca"),
+    ("Vivienda", "Servicios"),
+    ("Alimentacion", "Supermercado"),
+    ("Alimentacion", "Restaurantes"),
+    ("Transporte", "Combustible"),
+    ("Transporte", "Transporte publico"),
+    ("Salud", "Seguro"),
+    ("Salud", "Medicinas"),
+    ("Educacion", "Cursos"),
+    ("Finanzas", "Comisiones"),
+    ("Finanzas", "Intereses"),
+    ("Entretenimiento", "Suscripciones"),
+    ("Entretenimiento", "Ocio"),
+    ("Compras", "Ropa"),
+    ("Compras", "Hogar"),
+    ("Impuestos", "Impuestos"),
+    ("Otros", "Miscelaneo"),
+]
+
+DEFAULT_MERCHANT_RULES = {
+    "spotify": ("Entretenimiento", "Suscripciones", 0.9),
+    "netflix": ("Entretenimiento", "Suscripciones", 0.9),
+    "uber": ("Transporte", "Transporte publico", 0.85),
+    "lyft": ("Transporte", "Transporte publico", 0.85),
+    "walmart": ("Alimentacion", "Supermercado", 0.8),
+    "costco": ("Alimentacion", "Supermercado", 0.8),
+    "amazon": ("Compras", "Hogar", 0.7),
+    "nomina": ("Ingresos", "Salario", 0.9),
+    "salary": ("Ingresos", "Salario", 0.9),
+    "payroll": ("Ingresos", "Salario", 0.9),
+}
+
+
+@dataclass
+class DocumentMeta:
+    path: str
+    institution: str
+    product: str
+    last4: Optional[str]
+    currency: Optional[str]
+    period: Optional[str]
+    statement_date: Optional[str]
+    due_date: Optional[str]
+    holder: Optional[str]
+    doc_type: str
+    status: str
+    hash: str
+
+
+def file_hash(path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def normalize_date(value: str) -> Optional[str]:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return dt.datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            continue
+    try:
+        parsed = pd.to_datetime(value, errors="coerce")
+    except Exception:
+        parsed = pd.NaT
+    if pd.isna(parsed):
+        return None
+    return parsed.date().isoformat()
+
+
+def normalize_amount(value: str) -> Optional[float]:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    cleaned = re.sub(r"[^0-9,.-]", "", str(value))
+    if cleaned.count(",") > 1 and "." not in cleaned:
+        cleaned = cleaned.replace(",", "")
+    if cleaned.count(",") == 1 and cleaned.count(".") == 0:
+        cleaned = cleaned.replace(",", ".")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def guess_doc_type(text: str, filename: str) -> str:
+    lower = (text or "").lower() + " " + filename.lower()
+    if "tarjeta" in lower or "credit card" in lower:
+        return "tarjeta"
+    if "prestamo" in lower or "loan" in lower:
+        return "prestamo"
+    if "inversion" in lower or "investment" in lower or "broker" in lower:
+        return "inversion"
+    return "banco"
+
+
+def extract_text_from_pdf(path: str) -> str:
+    with pdfplumber.open(path) as pdf:
+        return "\n".join(page.extract_text() or "" for page in pdf.pages[:2])
+
+
+def detect_metadata(text: str, filename: str, path: str) -> DocumentMeta:
+    institution = None
+    product = None
+    last4 = None
+    currency = None
+    period = None
+    statement_date = None
+    due_date = None
+    holder = None
+    doc_type = guess_doc_type(text, filename)
+    hash_value = file_hash(path)
+
+    if text:
+        institution_match = re.search(r"(banco|bank|banamex|bbva|hsbc|scotiabank|citibanamex|santander)", text, re.IGNORECASE)
+        if institution_match:
+            institution = institution_match.group(0)
+        last4_match = re.search(r"(\*\*\*\*|\b)(\d{4})\b", text)
+        if last4_match:
+            last4 = last4_match.group(2)
+        currency_match = re.search(r"\b(USD|MXN|EUR)\b", text)
+        if currency_match:
+            currency = currency_match.group(1)
+        period_match = re.search(r"(\d{1,2}/\d{1,2}/\d{4})\s*(-|al)\s*(\d{1,2}/\d{1,2}/\d{4})", text)
+        if period_match:
+            period = f"{normalize_date(period_match.group(1))} a {normalize_date(period_match.group(3))}"
+        statement_match = re.search(r"(fecha de corte|statement date)[:\s]*([\d/\-]+)", text, re.IGNORECASE)
+        if statement_match:
+            statement_date = normalize_date(statement_match.group(2))
+        due_match = re.search(r"(fecha de pago|payment due)[:\s]*([\d/\-]+)", text, re.IGNORECASE)
+        if due_match:
+            due_date = normalize_date(due_match.group(2))
+        holder_match = re.search(r"titular[:\s]*([A-Za-zÁÉÍÓÚÑ\s]+)", text, re.IGNORECASE)
+        if holder_match:
+            holder = holder_match.group(1).strip()
+
+    if not institution:
+        institution = "Desconocida"
+    if not product:
+        product = os.path.splitext(filename)[0]
+
+    return DocumentMeta(
+        path=path,
+        institution=institution,
+        product=product,
+        last4=last4,
+        currency=currency,
+        period=period,
+        statement_date=statement_date,
+        due_date=due_date,
+        holder=holder,
+        doc_type=doc_type,
+        status="Activo",
+        hash=hash_value,
+    )
+
+
+def read_table_file(path: str) -> pd.DataFrame:
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".csv":
+        return pd.read_csv(path)
+    if ext in (".xls", ".xlsx"):
+        return pd.read_excel(path)
+    return pd.DataFrame()
+
+
+def extract_transactions_from_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame()
+    columns = {c.lower(): c for c in df.columns}
+    date_col = next((columns[c] for c in columns if "fecha" in c or "date" in c), None)
+    desc_col = next((columns[c] for c in columns if "descripcion" in c or "description" in c or "concept" in c), None)
+    amount_col = next((columns[c] for c in columns if "monto" in c or "amount" in c or "importe" in c), None)
+    debit_col = next((columns[c] for c in columns if "debito" in c or "cargo" in c), None)
+    credit_col = next((columns[c] for c in columns if "credito" in c or "abono" in c), None)
+
+    rows = []
+    for _, row in df.iterrows():
+        date_val = normalize_date(row.get(date_col)) if date_col else None
+        description = str(row.get(desc_col) or "").strip()
+        amount = None
+        if amount_col:
+            amount = normalize_amount(row.get(amount_col))
+        elif debit_col or credit_col:
+            debit = normalize_amount(row.get(debit_col)) if debit_col else None
+            credit = normalize_amount(row.get(credit_col)) if credit_col else None
+            if debit not in (None, 0):
+                amount = -abs(debit)
+            elif credit not in (None, 0):
+                amount = abs(credit)
+        if date_val and description and amount is not None:
+            rows.append({
+                "fecha": date_val,
+                "descripcion": description,
+                "monto": amount,
+            })
+    return pd.DataFrame(rows)
+
+
+def extract_transactions_from_pdf(path: str) -> pd.DataFrame:
+    rows = []
+    with pdfplumber.open(path) as pdf:
+        for page in pdf.pages:
+            table = page.extract_table()
+            if not table:
+                continue
+            df = pd.DataFrame(table[1:], columns=table[0])
+            rows.append(extract_transactions_from_df(df))
+    if not rows:
+        return pd.DataFrame()
+    return pd.concat(rows, ignore_index=True)
+
+
+def categorize_transaction(description: str, amount: float, rules: Dict[str, Tuple[str, str, float]]):
+    lower = description.lower()
+    for key, (cat, subcat, confidence) in rules.items():
+        if key in lower:
+            return cat, subcat, confidence, []
+    if amount > 0:
+        return "Ingresos", "Otros", 0.6, ["Ingresos/Salario", "Ingresos/Bonos", "Ingresos/Intereses"]
+    return "Otros", "Miscelaneo", 0.5, ["Alimentacion/Restaurantes", "Compras/Hogar", "Transporte/Combustible"]
+
+
+def detect_duplicate_documents(metas: List[DocumentMeta]) -> Tuple[List[DocumentMeta], List[Dict[str, str]]]:
+    seen = {}
+    duplicates = []
+    for meta in metas:
+        key = (meta.institution, meta.product, meta.period, meta.statement_date, meta.hash)
+        if key in seen:
+            meta.status = "Duplicado"
+            duplicates.append({
+                "documento": meta.path,
+                "duplicado_de": seen[key],
+            })
+        else:
+            seen[key] = meta.path
+    return metas, duplicates
+
+
+def similarity(a: str, b: str) -> float:
+    return SequenceMatcher(None, a.lower(), b.lower()).ratio()
+
+
+def detect_duplicate_transactions(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["es_duplicado"] = False
+    for idx, row in df.iterrows():
+        if df.at[idx, "es_duplicado"]:
+            continue
+        candidates = df[(df["cuenta"] == row["cuenta"]) & (df.index > idx)]
+        for cand_idx, cand in candidates.iterrows():
+            date_a = pd.to_datetime(row["fecha"])
+            date_b = pd.to_datetime(cand["fecha"])
+            if abs((date_a - date_b).days) <= 1 and row["monto"] == cand["monto"]:
+                if similarity(row["descripcion"], cand["descripcion"]) >= 0.85:
+                    df.at[cand_idx, "es_duplicado"] = True
+    return df
+
+
+def detect_internal_transfers(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["es_transferencia_interna"] = False
+    debits = df[df["monto"] < 0]
+    credits = df[df["monto"] > 0]
+    for idx, debit in debits.iterrows():
+        debit_date = pd.to_datetime(debit["fecha"])
+        possible = credits[(credits["moneda"] == debit["moneda"]) & (credits["cuenta"] != debit["cuenta"])]
+        for credit_idx, credit in possible.iterrows():
+            credit_date = pd.to_datetime(credit["fecha"])
+            if abs((credit_date - debit_date).days) <= 2 and abs(credit["monto"] + debit["monto"]) <= 0.01:
+                df.at[idx, "es_transferencia_interna"] = True
+                df.at[credit_idx, "es_transferencia_interna"] = True
+                df.at[idx, "contraparte"] = credit["cuenta"]
+                df.at[credit_idx, "contraparte"] = debit["cuenta"]
+                break
+    return df
+
+
+def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict[str, pd.DataFrame]:
+    if transactions.empty:
+        transactions = pd.DataFrame(columns=[
+            "fecha",
+            "descripcion",
+            "monto",
+            "moneda",
+            "tipo",
+            "categoria",
+            "subcategoria",
+            "confianza",
+            "alternativas",
+            "titular",
+            "cuenta",
+            "documento",
+            "es_duplicado",
+            "es_transferencia_interna",
+            "contraparte",
+            "monto_base",
+        ])
+
+    transactions["mes"] = transactions["fecha"].str.slice(0, 7)
+    pnl = transactions[(transactions["es_transferencia_interna"] == False)]
+    pnl = pnl.groupby(["mes", "titular", "categoria"], dropna=False)["monto_base"].sum().reset_index()
+
+    cashflow = transactions.groupby(["mes", "titular"], dropna=False)["monto_base"].sum().reset_index()
+
+    balance_rows = []
+    for meta in metas:
+        balance_rows.append({
+            "fecha": meta.statement_date,
+            "titular": meta.holder,
+            "activo_efectivo": None,
+            "activo_inversiones": None,
+            "pasivo_tarjetas": None,
+            "pasivo_prestamos": None,
+            "patrimonio": None,
+            "fuente": meta.path,
+            "estimado": True,
+        })
+    balance = pd.DataFrame(balance_rows)
+
+    pendientes = transactions[transactions["confianza"] < 0.7].copy()
+
+    return {
+        "Transacciones": transactions,
+        "PnL_Mensual": pnl,
+        "Cashflow_Mensual": cashflow,
+        "Balance_Mensual": balance,
+        "PendientesRevision": pendientes,
+    }
+
+
+def generate_summary(transactions: pd.DataFrame) -> str:
+    if transactions.empty:
+        return "No se encontraron transacciones para generar el resumen ejecutivo."
+    transactions["fecha"] = pd.to_datetime(transactions["fecha"])
+    last_month = transactions["fecha"].max().to_period("M")
+    ytd = transactions["fecha"].dt.year == transactions["fecha"].max().year
+    last_month_data = transactions[transactions["fecha"].dt.to_period("M") == last_month]
+    ytd_data = transactions[ytd]
+    top_last = (
+        last_month_data[last_month_data["monto"] < 0]
+        .groupby("categoria")["monto"]
+        .sum()
+        .abs()
+        .sort_values(ascending=False)
+        .head(10)
+    )
+    top_ytd = (
+        ytd_data[ytd_data["monto"] < 0]
+        .groupby("categoria")["monto"]
+        .sum()
+        .abs()
+        .sort_values(ascending=False)
+        .head(10)
+    )
+    summary = ["Resumen ejecutivo:"]
+    summary.append("Top 10 categorías de gasto último mes:")
+    for cat, amount in top_last.items():
+        summary.append(f"- {cat}: {amount:.2f}")
+    summary.append("Top 10 categorías de gasto YTD:")
+    for cat, amount in top_ytd.items():
+        summary.append(f"- {cat}: {amount:.2f}")
+    summary.append("Alertas: revisar transacciones duplicadas y suscripciones recurrentes detectadas.")
+    return "\n".join(summary)
+
+
+def process_folder(input_dir: str, output_path: str) -> None:
+    metas = []
+    logs = []
+    all_transactions = []
+    for root, _, files in os.walk(input_dir):
+        for filename in files:
+            if filename.startswith("."):
+                continue
+            path = os.path.join(root, filename)
+            ext = os.path.splitext(filename)[1].lower()
+            if ext not in (".pdf", ".csv", ".xls", ".xlsx"):
+                continue
+            text = ""
+            if ext == ".pdf":
+                text = extract_text_from_pdf(path)
+            meta = detect_metadata(text, filename, path)
+            metas.append(meta)
+            try:
+                if ext == ".pdf":
+                    df = extract_transactions_from_pdf(path)
+                else:
+                    df = extract_transactions_from_df(read_table_file(path))
+                if not df.empty:
+                    df["documento"] = path
+                    df["cuenta"] = meta.product
+                    df["moneda"] = meta.currency or BASE_CURRENCY
+                    df["titular"] = meta.holder or "Desconocido"
+                    all_transactions.append(df)
+            except Exception as exc:
+                logs.append({"archivo": path, "error": str(exc)})
+
+    metas, duplicated_docs = detect_duplicate_documents(metas)
+    transactions = pd.concat(all_transactions, ignore_index=True) if all_transactions else pd.DataFrame()
+
+    if not transactions.empty:
+        transactions["tipo"] = transactions["monto"].apply(lambda x: "credito" if x > 0 else "debito")
+        categorized = transactions.apply(
+            lambda row: categorize_transaction(row["descripcion"], row["monto"], DEFAULT_MERCHANT_RULES),
+            axis=1,
+            result_type="expand",
+        )
+        transactions[["categoria", "subcategoria", "confianza", "alternativas"]] = categorized
+        transactions["monto_base"] = transactions["monto"]
+        transactions = detect_duplicate_transactions(transactions)
+        transactions = detect_internal_transfers(transactions)
+    outputs = build_outputs(transactions, metas)
+
+    params_df = pd.DataFrame({
+        "personas": ["Titular A", "Titular B"],
+        "moneda_base": [BASE_CURRENCY, None],
+    })
+    categorias_df = pd.DataFrame(CATEGORY_CATALOG, columns=["categoria", "subcategoria"])
+    reglas_df = pd.DataFrame(
+        [
+            {"merchant": k, "categoria": v[0], "subcategoria": v[1], "confianza": v[2]}
+            for k, v in DEFAULT_MERCHANT_RULES.items()
+        ]
+    )
+    documentos_df = pd.DataFrame([
+        {
+            "archivo": meta.path,
+            "institucion": meta.institution,
+            "producto": meta.product,
+            "ultimos4": meta.last4,
+            "moneda": meta.currency,
+            "periodo": meta.period,
+            "fecha_corte": meta.statement_date,
+            "fecha_pago": meta.due_date,
+            "titular": meta.holder,
+            "tipo": meta.doc_type,
+            "status": meta.status,
+            "hash": meta.hash,
+        }
+        for meta in metas
+    ])
+
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        params_df.to_excel(writer, sheet_name="Parametros", index=False)
+        categorias_df.to_excel(writer, sheet_name="Categorias", index=False)
+        reglas_df.to_excel(writer, sheet_name="ReglasCategorias", index=False)
+        documentos_df.to_excel(writer, sheet_name="Documentos", index=False)
+        outputs["Transacciones"].to_excel(writer, sheet_name="Transacciones", index=False)
+        outputs["PnL_Mensual"].to_excel(writer, sheet_name="PnL_Mensual", index=False)
+        outputs["Cashflow_Mensual"].to_excel(writer, sheet_name="Cashflow_Mensual", index=False)
+        outputs["Balance_Mensual"].to_excel(writer, sheet_name="Balance_Mensual", index=False)
+        outputs["PendientesRevision"].to_excel(writer, sheet_name="PendientesRevision", index=False)
+        pd.DataFrame(duplicated_docs).to_excel(writer, sheet_name="DocumentosDuplicados", index=False)
+        pd.DataFrame(logs).to_excel(writer, sheet_name="Logs", index=False)
+
+    summary_path = os.path.splitext(output_path)[0] + "_Resumen.txt"
+    with open(summary_path, "w", encoding="utf-8") as handle:
+        handle.write(generate_summary(transactions))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Consolidar estado financiero familiar.")
+    parser.add_argument("input_dir", help="Carpeta con documentos PDF/CSV/XLSX")
+    parser.add_argument(
+        "--output",
+        default="EstadoFinanciero.xlsx",
+        help="Ruta del archivo Excel de salida",
+    )
+    args = parser.parse_args()
+    process_folder(args.input_dir, args.output)
+
+
+if __name__ == "__main__":
+    main()
