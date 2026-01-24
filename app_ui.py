@@ -8,6 +8,26 @@ import streamlit as st
 from estado_financiero import build_outputs, file_hash, generate_summary, process_folder
 
 
+DEFAULT_USERNAME = "aangeles"
+DEFAULT_PASSWORD = "123angeles"
+
+
+def render_login() -> None:
+    st.sidebar.header("Acceso")
+    st.sidebar.caption("Usa el usuario por defecto para ingresar.")
+    with st.sidebar.form("login_form"):
+        username = st.text_input("Usuario")
+        password = st.text_input("Clave", type="password")
+        submitted = st.form_submit_button("Ingresar")
+        if submitted:
+            if username == DEFAULT_USERNAME and password == DEFAULT_PASSWORD:
+                st.session_state["authenticated"] = True
+                st.sidebar.success("Acceso concedido.")
+            else:
+                st.session_state["authenticated"] = False
+                st.sidebar.error("Usuario o clave incorrectos.")
+
+
 def hash_uploaded_files(uploaded_files: List) -> Dict[str, List[str]]:
     hashes: Dict[str, List[str]] = {}
     for uploaded in uploaded_files:
@@ -21,7 +41,28 @@ def hash_uploaded_files(uploaded_files: List) -> Dict[str, List[str]]:
 
 
 st.set_page_config(page_title="Estado Financiero Familiar", layout="wide")
+
+if "authenticated" not in st.session_state:
+    st.session_state["authenticated"] = False
+
+with st.sidebar:
+    render_login()
+
+if not st.session_state["authenticated"]:
+    st.title("Estado Financiero Familiar")
+    st.info("Inicia sesión para acceder a la consola financiera.")
+    st.stop()
+
 st.title("Estado Financiero Familiar")
+st.markdown(
+    """
+    <div style="padding: 1rem; border-radius: 12px; background: #f6fbff; border: 1px solid #d6e4ff;">
+        <strong>Consolida y analiza tus finanzas familiares en un solo panel.</strong><br/>
+        Sube documentos bancarios, revisa duplicados y exporta el reporte final.
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 st.write("Carga archivos PDF/CSV/XLSX para generar el consolidado y detectar duplicados.")
 
 with st.sidebar:

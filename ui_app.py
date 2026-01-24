@@ -1,4 +1,3 @@
-import os
 import tempfile
 from pathlib import Path
 
@@ -8,14 +7,54 @@ from estado_financiero import process_folder
 
 
 ALLOWED_EXTENSIONS = {".pdf", ".csv", ".xls", ".xlsx"}
+DEFAULT_USERNAME = "aangeles"
+DEFAULT_PASSWORD = "123angeles"
+
+
+def render_login() -> None:
+    st.sidebar.header("Acceso")
+    st.sidebar.caption("Usa las credenciales por defecto para ingresar.")
+    with st.sidebar.form("login_form"):
+        username = st.text_input("Usuario")
+        password = st.text_input("Clave", type="password")
+        submitted = st.form_submit_button("Ingresar")
+        if submitted:
+            if username == DEFAULT_USERNAME and password == DEFAULT_PASSWORD:
+                st.session_state["authenticated"] = True
+                st.sidebar.success("Acceso concedido.")
+            else:
+                st.session_state["authenticated"] = False
+                st.sidebar.error("Usuario o clave incorrectos.")
 
 
 st.set_page_config(page_title="Estado Familias - UI", page_icon="📊", layout="centered")
 
+if "authenticated" not in st.session_state:
+    st.session_state["authenticated"] = False
+
+render_login()
+
+if not st.session_state["authenticated"]:
+    st.title("Estado financiero familiar")
+    st.info("Inicia sesión para cargar tus documentos y generar el estado financiero.")
+    st.stop()
+
 st.title("Estado financiero familiar")
 st.markdown(
-    "Carga tus documentos y genera un Excel consolidado con el resumen ejecutivo en minutos."
+    """
+    <div style="padding: 1rem; border-radius: 12px; background: #f5f7ff; border: 1px solid #e3e8ff;">
+        <strong>Sube tus documentos y obtén un Excel consolidado en minutos.</strong><br/>
+        Organiza tus ingresos, gastos y flujo de caja en un solo lugar.
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
+
+st.markdown("### ¿Cómo funciona?")
+col1, col2, col3 = st.columns(3)
+col1.metric("1. Carga", "PDF / CSV / XLSX")
+col2.metric("2. Procesa", "Automático")
+col3.metric("3. Descarga", "Excel + Resumen")
 
 uploaded_files = st.file_uploader(
     "Documentos PDF/CSV/XLSX",
@@ -26,9 +65,10 @@ uploaded_files = st.file_uploader(
 output_name = st.text_input("Nombre del archivo de salida", value="EstadoFinanciero.xlsx")
 
 if uploaded_files:
-    st.write("**Archivos cargados**")
+    st.subheader("Archivos cargados")
+    st.caption("Revisa los archivos antes de procesar.")
     for file in uploaded_files:
-        st.write(f"- {file.name}")
+        st.write(f"✅ {file.name}")
 
 if st.button("Generar estado financiero", type="primary"):
     if not uploaded_files:
