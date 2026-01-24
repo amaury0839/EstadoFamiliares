@@ -1,4 +1,4 @@
-# App de control financiero de la Familia Angeles Delgado
+# App de control financiero de Finanzas Angeles Delgado
 
 Herramienta para consolidar el control financiero familiar a partir de documentos PDF/CSV/XLSX.
 
