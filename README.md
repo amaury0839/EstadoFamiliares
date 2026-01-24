@@ -1,6 +1,6 @@
-# EstadoFamiliares
+# App de control financiero de la Familia Angeles Delgado
 
-Herramienta para consolidar estados financieros personales a partir de documentos PDF/CSV/XLSX.
+Herramienta para consolidar el control financiero familiar a partir de documentos PDF/CSV/XLSX.
 
 ## Uso (CLI)
 
