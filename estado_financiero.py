@@ -1,8 +1,11 @@
 import argparse
 import datetime as dt
 import hashlib
+import json
 import os
 import re
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Dict, List, Optional, Tuple
@@ -250,6 +253,73 @@ def categorize_transaction(description: str, amount: float, rules: Dict[str, Tup
     return "Otros", "Miscelaneo", 0.5, ["Alimentacion/Restaurantes", "Compras/Hogar", "Transporte/Combustible"]
 
 
+def ai_categorize_transaction(
+    description: str,
+    amount: float,
+    api_key: str,
+    model: str,
+) -> Optional[Tuple[str, str, float, List[str]]]:
+    if not api_key:
+        return None
+    catalog_lines = [f"- {cat} / {subcat}" for cat, subcat in CATEGORY_CATALOG]
+    payload = {
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": 150,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Eres un asistente financiero. Clasifica transacciones en categoria y subcategoria "
+                    "usando solo las opciones proporcionadas. Responde en JSON con campos: "
+                    "categoria, subcategoria, confianza (0-1), alternativas (lista de strings)."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Transaccion: '{description}' por monto {amount:.2f}.\n"
+                    "Opciones disponibles:\n"
+                    f"{chr(10).join(catalog_lines)}"
+                ),
+            },
+        ],
+    }
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        "https://api.openai.com/v1/chat/completions",
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            body = response.read().decode("utf-8")
+    except urllib.error.URLError:
+        return None
+    try:
+        content = json.loads(body)["choices"][0]["message"]["content"]
+        result = json.loads(content)
+    except (KeyError, json.JSONDecodeError, IndexError, TypeError):
+        return None
+    category = result.get("categoria")
+    subcategory = result.get("subcategoria")
+    if not category or not subcategory:
+        return None
+    confidence = result.get("confianza")
+    try:
+        confidence = float(confidence) if confidence is not None else 0.6
+    except (TypeError, ValueError):
+        confidence = 0.6
+    alternatives = result.get("alternativas") or []
+    if not isinstance(alternatives, list):
+        alternatives = []
+    return category, subcategory, confidence, alternatives
+
+
 def detect_duplicate_documents(metas: List[DocumentMeta]) -> Tuple[List[DocumentMeta], List[Dict[str, str]]]:
     seen = {}
     duplicates = []
@@ -393,7 +463,13 @@ def generate_summary(transactions: pd.DataFrame) -> str:
     return "\n".join(summary)
 
 
-def process_folder(input_dir: str, output_path: str) -> None:
+def process_folder(
+    input_dir: str,
+    output_path: str,
+    use_ai: bool = False,
+    openai_model: str = "gpt-4o-mini",
+    openai_api_key: Optional[str] = None,
+) -> Tuple[pd.DataFrame, List[DocumentMeta], List[Dict[str, str]], List[Dict[str, str]]]:
     metas = []
     logs = []
     all_transactions = []
@@ -428,12 +504,28 @@ def process_folder(input_dir: str, output_path: str) -> None:
     transactions = pd.concat(all_transactions, ignore_index=True) if all_transactions else pd.DataFrame()
 
     if not transactions.empty:
+        ai_cache: Dict[Tuple[str, float], Tuple[str, str, float, List[str]]] = {}
+
+        def categorize_row(row: pd.Series):
+            base = categorize_transaction(row["descripcion"], row["monto"], DEFAULT_MERCHANT_RULES)
+            if not use_ai or base[2] >= 0.75:
+                return base
+            cache_key = (row["descripcion"], row["monto"])
+            if cache_key in ai_cache:
+                return ai_cache[cache_key]
+            ai_result = ai_categorize_transaction(
+                row["descripcion"],
+                row["monto"],
+                openai_api_key or "",
+                openai_model,
+            )
+            if ai_result:
+                ai_cache[cache_key] = ai_result
+                return ai_result
+            return base
+
         transactions["tipo"] = transactions["monto"].apply(lambda x: "credito" if x > 0 else "debito")
-        categorized = transactions.apply(
-            lambda row: categorize_transaction(row["descripcion"], row["monto"], DEFAULT_MERCHANT_RULES),
-            axis=1,
-            result_type="expand",
-        )
+        categorized = transactions.apply(categorize_row, axis=1, result_type="expand")
         transactions[["categoria", "subcategoria", "confianza", "alternativas"]] = categorized
         transactions["monto_base"] = transactions["monto"]
         transactions = detect_duplicate_transactions(transactions)
@@ -485,6 +577,7 @@ def process_folder(input_dir: str, output_path: str) -> None:
     summary_path = os.path.splitext(output_path)[0] + "_Resumen.txt"
     with open(summary_path, "w", encoding="utf-8") as handle:
         handle.write(generate_summary(transactions))
+    return transactions, metas, duplicated_docs, logs
 
 
 def main() -> None:
@@ -495,8 +588,24 @@ def main() -> None:
         default="EstadoFinanciero.xlsx",
         help="Ruta del archivo Excel de salida",
     )
+    parser.add_argument(
+        "--use-ai",
+        action="store_true",
+        help="Usar IA (OpenAI) para categorizar transacciones con baja confianza.",
+    )
+    parser.add_argument(
+        "--openai-model",
+        default="gpt-4o-mini",
+        help="Modelo OpenAI para clasificación IA.",
+    )
     args = parser.parse_args()
-    process_folder(args.input_dir, args.output)
+    process_folder(
+        args.input_dir,
+        args.output,
+        use_ai=args.use_ai,
+        openai_model=args.openai_model,
+        openai_api_key=os.getenv("OPENAI_API_KEY"),
+    )
 
 
 if __name__ == "__main__":
