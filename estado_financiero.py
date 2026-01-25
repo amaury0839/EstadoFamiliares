@@ -205,7 +205,7 @@ def save_history(
         existing_docs = pd.read_csv(documents_path)
         documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
     if not documentos_df.empty and "hash" in documentos_df.columns:
-        documentos_df = documentos_df.drop_duplicates(subset=["hash", "archivo"])
+        documentos_df = documentos_df.drop_duplicates(subset=["hash"])
     documentos_df.to_csv(documents_path, index=False)
 
     return {

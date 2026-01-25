@@ -210,6 +210,8 @@ def create_sqlite_db(
     documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
     if documentos_df.empty:
         documentos_df = pd.DataFrame(columns=document_columns)
+    else:
+        documentos_df = documentos_df.drop_duplicates(subset=["hash"])
     dup_df = pd.DataFrame(duplicated_docs)
     if dup_df.empty:
         dup_df = pd.DataFrame(columns=["documento", "duplicado_de"])
@@ -456,6 +458,19 @@ def persist_uploaded_files(
     return saved_paths
 
 
+def hash_uploaded_file(file) -> str:
+    return hashlib.sha256(file.getbuffer().tobytes()).hexdigest()
+
+
+def cleanup_processed_uploads(job_dir: Path) -> None:
+    for path in job_dir.iterdir():
+        if path.is_file() and path.suffix.lower() in ALLOWED_EXTENSIONS:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+
+
 def run_processing_job(
     job_dir: Path,
     output_name: str,
@@ -485,6 +500,7 @@ def run_processing_job(
     if local_db_path:
         create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
     summary_path = output_path.with_name(f"{output_path.stem}_Resumen.txt")
+    cleanup_processed_uploads(job_dir)
     return {
         "output_path": str(output_path),
         "summary_path": str(summary_path),
@@ -730,6 +746,8 @@ apply_theme()
 
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
+if "processed_hashes" not in st.session_state:
+    st.session_state["processed_hashes"] = set()
 
 if not st.session_state["authenticated"]:
     render_login()
@@ -957,6 +975,10 @@ if menu_option == "Carga":
         try:
             processing_result = processing_future.result()
             st.session_state["processing_result"] = processing_result
+            processing_hashes = st.session_state.pop("processing_hashes", set())
+            if processing_hashes:
+                processed_hashes = st.session_state.get("processed_hashes", set())
+                st.session_state["processed_hashes"] = processed_hashes.union(processing_hashes)
         except Exception as exc:
             st.session_state["processing_error"] = str(exc)
         finally:
@@ -968,12 +990,30 @@ if menu_option == "Carga":
         elif processing_future and not processing_future.done():
             st.warning("Ya hay un procesamiento en curso.")
         else:
+            processed_hashes = st.session_state.get("processed_hashes", set())
+            hash_groups: dict[str, list] = {}
+            for file in uploaded_files:
+                digest = hash_uploaded_file(file)
+                hash_groups.setdefault(digest, []).append(file)
+            duplicate_names = [
+                file.name for files in hash_groups.values() if len(files) > 1 for file in files
+            ]
+            if duplicate_names:
+                st.warning(
+                    "Se detectaron archivos duplicados y se ignorarán copias repetidas: "
+                    + ", ".join(sorted(set(duplicate_names)))
+                )
+            new_hashes = [digest for digest in hash_groups if digest not in processed_hashes]
+            new_files = [hash_groups[digest][0] for digest in new_hashes]
+            if not new_files:
+                st.info("Todos los archivos ya fueron procesados previamente.")
+                st.stop()
             sanitized_name = output_name.strip() or "EstadoFinanciero.xlsx"
             if not sanitized_name.lower().endswith(".xlsx"):
                 sanitized_name = f"{sanitized_name}.xlsx"
             job_root = Path(ensure_upload_dir())
             job_dir = job_root / datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-            saved_paths = persist_uploaded_files(uploaded_files, job_dir)
+            saved_paths = persist_uploaded_files(new_files, job_dir)
             if not saved_paths:
                 st.warning("No se encontraron archivos válidos para procesar.")
             else:
@@ -991,6 +1031,7 @@ if menu_option == "Carga":
                     local_db_path,
                 )
                 st.session_state["processing_future"] = future
+                st.session_state["processing_hashes"] = set(new_hashes)
                 st.session_state.pop("processing_result", None)
                 st.session_state.pop("processing_error", None)
                 st.session_state.pop("drive_upload_done", None)
