@@ -899,6 +899,53 @@ def reconcile_ai_validation(
     return extracted, missing_logs
 
 
+def fill_zero_amounts_with_ai(
+    extracted: pd.DataFrame,
+    ai_transactions: List[Dict[str, object]],
+    max_fill_logs: int = 5,
+) -> Tuple[pd.DataFrame, List[Dict[str, str]]]:
+    if extracted.empty or not ai_transactions:
+        return extracted, []
+    if "monto" not in extracted.columns:
+        return extracted, []
+    extracted = extracted.copy()
+    zero_mask = extracted["monto"].fillna(0).astype(float) == 0
+    if not zero_mask.any():
+        return extracted, []
+
+    def normalize_key(date_val: str, desc: str) -> Tuple[str, str]:
+        clean_desc = " ".join(str(desc).lower().split())
+        return date_val, clean_desc
+
+    ai_amounts: Dict[Tuple[str, str], float] = {}
+    for tx in ai_transactions:
+        date_val = tx.get("fecha")
+        desc = tx.get("descripcion")
+        amount = tx.get("monto")
+        if not date_val or not desc or amount is None:
+            continue
+        ai_amounts[normalize_key(date_val, desc)] = float(amount)
+
+    fill_logs = []
+    for idx, row in extracted[zero_mask].iterrows():
+        key = normalize_key(row.get("fecha"), row.get("descripcion"))
+        ai_amount = ai_amounts.get(key)
+        if ai_amount is None or ai_amount == 0:
+            continue
+        extracted.at[idx, "monto"] = ai_amount
+        if len(fill_logs) < max_fill_logs:
+            fill_logs.append(
+                {
+                    "archivo": "",
+                    "error": (
+                        "Monto en 0 corregido con IA: "
+                        f"{row.get('fecha')} | {row.get('descripcion')} | {ai_amount}"
+                    ),
+                }
+            )
+    return extracted, fill_logs
+
+
 def ai_categorize_transaction(
     description: str,
     amount: float,
@@ -1327,6 +1374,15 @@ def process_folder(
                 )
             if use_ai_extraction and df.empty and ai_transactions:
                 df = ai_transactions_to_df(ai_transactions)
+            if use_ai_extraction and text and not df.empty and ai_transactions:
+                df, fill_logs = fill_zero_amounts_with_ai(df, ai_transactions)
+                for entry in fill_logs:
+                    logs.append(
+                        {
+                            "archivo": path,
+                            "error": entry.get("error", "Monto cero sin corrección IA."),
+                        }
+                    )
             if use_ai_validation and text and not df.empty:
                 df, validation_logs = reconcile_ai_validation(df, ai_transactions)
                 for entry in validation_logs:
