@@ -207,6 +207,10 @@ def ingest_uploaded_files(
     openai_api_key: Optional[str],
     gemini_api_key: Optional[str],
     gemini_model: str,
+    use_ai_validation: bool,
+    use_ai_extraction: bool,
+    use_ai_ocr: bool,
+    ocr_mode: str,
     use_ai_ocr: bool,
     ocr_mode: str,
     use_ai_validation: bool,
@@ -231,6 +235,10 @@ def ingest_uploaded_files(
             openai_api_key=openai_api_key,
             gemini_api_key=gemini_api_key,
             gemini_model=gemini_model,
+            use_ai_validation=use_ai_validation,
+            use_ai_extraction=use_ai_extraction,
+            use_ai_ocr=use_ai_ocr,
+            ocr_mode=ocr_mode,
             use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
             ocr_mode=ocr_mode,
             use_ai_validation=use_ai_validation,
@@ -322,6 +330,10 @@ with st.sidebar:
     st.divider()
     st.subheader("Validación con IA")
     use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
+    use_ai_extraction = st.toggle(
+        "Extraer transacciones con IA (estados de cuenta)",
+        value=True,
+    )
     st.divider()
     st.header("Google Drive")
     drive_enabled = st.toggle(
@@ -354,6 +366,7 @@ drive_config = DriveConfig(
     shared_drive_id=drive_shared_id or None,
     delegate_subject=drive_delegate_subject or None,
 )
+ai_needs_openai = use_ai or use_ai_validation or use_ai_extraction
 local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 guardar_historico = True
 mostrar_historico = True
@@ -421,9 +434,13 @@ if menu_option == "Carga":
                     use_ai=use_ai,
                     ai_provider="gemini" if ai_provider == "Gemini" else "openai",
                     openai_model=model,
-                    openai_api_key=api_key if use_ai else None,
+                    openai_api_key=api_key if ai_needs_openai else None,
                     gemini_api_key=gemini_api_key or None,
                     gemini_model=gemini_model,
+                    use_ai_validation=use_ai_validation,
+                    use_ai_extraction=use_ai_extraction,
+                    use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                    ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
                     use_ai_ocr=use_ai_ocr,
                     ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
                     use_ai_validation=use_ai_validation,
@@ -432,6 +449,28 @@ if menu_option == "Carga":
                     drive_status_placeholder=drive_status_placeholder,
                     guardar_historico=guardar_historico,
                 )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for uploaded in uploaded_files:
+                target_path = os.path.join(temp_dir, uploaded.name)
+                with open(target_path, "wb") as handle:
+                    handle.write(uploaded.getbuffer())
+
+            output_path = os.path.join(temp_dir, "EstadoFinanciero.xlsx")
+            transactions, metas, duplicated_docs, logs = process_folder(
+                temp_dir,
+                output_path,
+                use_ai=use_ai,
+                ai_provider="gemini" if ai_provider == "Gemini" else "openai",
+                openai_model=model,
+                openai_api_key=api_key if ai_needs_openai else None,
+                gemini_api_key=gemini_api_key or None,
+                gemini_model=gemini_model,
+                progress_callback=progress_callback if mostrar_progreso_pdf else None,
+                use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                use_ai_validation=use_ai_validation,
+                use_ai_extraction=use_ai_extraction,
+            )
             st.session_state["processed_hashes"] = processed_hashes.union(new_hashes)
             st.success(
                 "Archivos procesados. "
@@ -513,13 +552,14 @@ if menu_option == "Carga":
                     use_ai=use_ai,
                     ai_provider="gemini" if ai_provider == "Gemini" else "openai",
                     openai_model=model,
-                    openai_api_key=api_key if use_ai else None,
+                    openai_api_key=api_key if ai_needs_openai else None,
                     gemini_api_key=gemini_api_key or None,
                     gemini_model=gemini_model,
                     progress_callback=progress_callback if mostrar_progreso_pdf else None,
                     use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
                     ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
                     use_ai_validation=use_ai_validation,
+                    use_ai_extraction=use_ai_extraction,
                 )
                 progress_bar.progress(1.0)
                 status.update(label="Procesamiento completado.", state="complete", expanded=False)
