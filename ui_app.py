@@ -302,6 +302,10 @@ def ingest_uploaded_files(
     db_path: str,
     gemini_api_key: str,
     gemini_model: str,
+    use_ai_ocr: bool,
+    ocr_mode: str,
+    use_ai_validation: bool,
+    use_ai_extraction: bool,
     drive_enabled: bool,
     drive_config: DriveConfig,
     drive_status_placeholder,
@@ -316,8 +320,13 @@ def ingest_uploaded_files(
         transactions, metas, duplicated_docs, logs = process_folder(
             str(tmp_path),
             str(output_path),
+            ai_provider="gemini",
             gemini_api_key=gemini_api_key or None,
             gemini_model=gemini_model,
+            use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+            ocr_mode=ocr_mode,
+            use_ai_validation=use_ai_validation,
+            use_ai_extraction=use_ai_extraction,
         )
 
         counts = append_sqlite_history(
@@ -679,7 +688,7 @@ if menu_option == "Carga":
 
 st.markdown("## Opciones de IA")
 st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
-ai_col1, ai_col2, ai_col3 = st.columns(3)
+ai_col1, ai_col2, ai_col3, ai_col4 = st.columns(4)
 with ai_col1:
     use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
 with ai_col2:
@@ -690,6 +699,11 @@ with ai_col2:
     )
 with ai_col3:
     use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
+with ai_col4:
+    use_ai_extraction = st.toggle(
+        "Extraer transacciones con IA",
+        value=True,
+    )
 
 st.markdown("## Centro de carga")
 upload_col, config_col = st.columns([2, 1])
@@ -760,6 +774,7 @@ if st.button("Generar estado financiero", type="primary"):
                         use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
                         ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
                         use_ai_validation=use_ai_validation,
+                        use_ai_extraction=use_ai_extraction,
                     )
                 except Exception as exc:
                     st.error(f"No se pudo generar el archivo: {exc}")
@@ -829,6 +844,10 @@ if uploaded_files:
                 local_db_path,
                 gemini_api_key,
                 gemini_model,
+                use_ai_ocr,
+                "force" if "Forzar" in ocr_mode_label else "auto",
+                use_ai_validation,
+                use_ai_extraction,
                 drive_enabled,
                 drive_config,
                 drive_status_placeholder,

@@ -208,6 +208,10 @@ def ingest_uploaded_files(
     openai_api_key: Optional[str],
     gemini_api_key: Optional[str],
     gemini_model: str,
+    use_ai_validation: bool,
+    use_ai_extraction: bool,
+    use_ai_ocr: bool,
+    ocr_mode: str,
     drive_enabled: bool,
     drive_config: DriveConfig,
     drive_status_placeholder,
@@ -229,6 +233,10 @@ def ingest_uploaded_files(
             openai_api_key=openai_api_key,
             gemini_api_key=gemini_api_key,
             gemini_model=gemini_model,
+            use_ai_validation=use_ai_validation,
+            use_ai_extraction=use_ai_extraction,
+            use_ai_ocr=use_ai_ocr,
+            ocr_mode=ocr_mode,
         )
 
         counts = append_sqlite_history(
@@ -317,6 +325,10 @@ with st.sidebar:
     st.divider()
     st.subheader("Validación con IA")
     use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
+    use_ai_extraction = st.toggle(
+        "Extraer transacciones con IA (estados de cuenta)",
+        value=True,
+    )
     st.divider()
     st.header("Google Drive")
     drive_enabled = st.toggle(
@@ -343,6 +355,7 @@ drive_config = DriveConfig(
     db_name=drive_db_name.strip() or drive_config.db_name,
     shared_drive_id=drive_shared_id or None,
 )
+ai_needs_openai = use_ai or use_ai_validation or use_ai_extraction
 local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 guardar_historico = True
 mostrar_historico = True
@@ -410,34 +423,18 @@ if menu_option == "Carga":
                     use_ai=use_ai,
                     ai_provider="gemini" if ai_provider == "Gemini" else "openai",
                     openai_model=model,
-                    openai_api_key=api_key if use_ai else None,
+                    openai_api_key=api_key if ai_needs_openai else None,
                     gemini_api_key=gemini_api_key or None,
                     gemini_model=gemini_model,
+                    use_ai_validation=use_ai_validation,
+                    use_ai_extraction=use_ai_extraction,
+                    use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                    ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
                     drive_enabled=drive_enabled,
                     drive_config=drive_config,
                     drive_status_placeholder=drive_status_placeholder,
                     guardar_historico=guardar_historico,
                 )
-            elif event == "file_error":
-                logs_preview.append(f"⚠️ Error en {payload.get('filename')}: {payload.get('error')}")
-            elif event == "file_end":
-                logs_preview.append(f"✔️ Archivo terminado: {payload.get('filename')}")
-
-            total_files = max(progress_state["total_files"], 1)
-            if event == "file_end":
-                progress_value = (progress_state["file_index"]) / total_files
-            elif progress_state["total_pages"]:
-                progress_value = (
-                    (progress_state["file_index"] - 1)
-                    + (progress_state["page"] / progress_state["total_pages"])
-                ) / total_files
-            else:
-                progress_value = (progress_state["file_index"] - 1) / total_files
-
-            progress_bar.progress(min(max(progress_value, 0.0), 1.0))
-            if logs_preview:
-                log_placeholder.markdown("\n".join(logs_preview[-10:]))
-
         with tempfile.TemporaryDirectory() as temp_dir:
             for uploaded in uploaded_files:
                 target_path = os.path.join(temp_dir, uploaded.name)
@@ -451,13 +448,15 @@ if menu_option == "Carga":
                 use_ai=use_ai,
                 ai_provider="gemini" if ai_provider == "Gemini" else "openai",
                 openai_model=model,
-                openai_api_key=api_key or None,
+                openai_api_key=api_key if ai_needs_openai else None,
                 gemini_api_key=gemini_api_key or None,
                 gemini_model=gemini_model,
                 progress_callback=progress_callback if mostrar_progreso_pdf else None,
                 use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
                 ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
                 use_ai_validation=use_ai_validation,
+                use_ai_extraction=use_ai_extraction,
+            )
             st.session_state["processed_hashes"] = processed_hashes.union(new_hashes)
             st.success(
                 "Archivos procesados. "
@@ -539,10 +538,14 @@ if menu_option == "Carga":
                     use_ai=use_ai,
                     ai_provider="gemini" if ai_provider == "Gemini" else "openai",
                     openai_model=model,
-                    openai_api_key=api_key if use_ai else None,
+                    openai_api_key=api_key if ai_needs_openai else None,
                     gemini_api_key=gemini_api_key or None,
                     gemini_model=gemini_model,
                     progress_callback=progress_callback if mostrar_progreso_pdf else None,
+                    use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                    ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                    use_ai_validation=use_ai_validation,
+                    use_ai_extraction=use_ai_extraction,
                 )
                 progress_bar.progress(1.0)
                 status.update(label="Procesamiento completado.", state="complete", expanded=False)

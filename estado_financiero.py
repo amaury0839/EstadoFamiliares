@@ -41,7 +41,8 @@ HISTORY_TRANSACTIONS_FILE = "historico_transacciones.csv"
 HISTORY_DOCUMENTS_FILE = "historico_documentos.csv"
 
 INSTITUTION_RE = re.compile(
-    r"(banco|bank|banamex|bbva|hsbc|scotiabank|citibanamex|santander)",
+    r"(banco|bank|banamex|bbva|hsbc|scotiabank|citibanamex|santander|banorte|inbursa|"
+    r"citi|american express|amex|banregio|hey banco|nu)",
     re.IGNORECASE,
 )
 LAST4_RE = re.compile(r"(\*\*\*\*|\b)(\d{4})\b")
@@ -315,12 +316,14 @@ def infer_year_from_meta(meta: "DocumentMeta") -> Optional[int]:
 
 def guess_doc_type(text: str, filename: str) -> str:
     lower = (text or "").lower() + " " + filename.lower()
-    if "tarjeta" in lower or "credit card" in lower:
+    if "tarjeta" in lower or "credit card" in lower or "tc" in lower:
         return "tarjeta"
     if "prestamo" in lower or "loan" in lower:
         return "prestamo"
-    if "inversion" in lower or "investment" in lower or "broker" in lower:
+    if "inversion" in lower or "investment" in lower or "broker" in lower or "portafolio" in lower:
         return "inversion"
+    if "cuenta" in lower or "account statement" in lower or "checking" in lower or "savings" in lower:
+        return "cuenta"
     return "banco"
 
 
@@ -743,10 +746,13 @@ def ai_extract_transactions_from_text(
     if len(snippet) > 12000:
         snippet = snippet[:12000]
     prompt = (
-        "Extrae transacciones bancarias del texto siguiente. "
+        "Extrae transacciones de estados de cuenta bancarios, tarjetas de credito o inversiones. "
         "Responde solo en JSON con un objeto: {\"transactions\": [ ... ]}. "
-        "Cada transacción debe incluir fecha (YYYY-MM-DD), descripcion, monto (numero, "
-        "negativo para cargos, positivo para abonos) y confianza (0-1)."
+        "Cada transaccion debe incluir fecha (YYYY-MM-DD), descripcion, monto (numero, "
+        "negativo para cargos/compras/retiros, positivo para abonos/depositos/ventas) y confianza "
+        "(0-1). Para inversiones usa el impacto neto en efectivo: compras negativas, ventas "
+        "positivas, dividendos o intereses positivos, comisiones negativas. Ignora saldos, "
+        "resumenes, totales del periodo y cuadros de posiciones."
         "\n\nTexto:\n"
         f"{snippet}"
     )
@@ -795,6 +801,26 @@ def ai_extract_transactions_from_text(
                 }
             )
     return transactions
+
+
+def ai_transactions_to_df(ai_transactions: List[Dict[str, object]]) -> pd.DataFrame:
+    if not ai_transactions:
+        return pd.DataFrame()
+    rows = []
+    for item in ai_transactions:
+        date_val = normalize_date(item.get("fecha"))
+        description = str(item.get("descripcion") or "").strip()
+        amount = normalize_amount(item.get("monto"))
+        if date_val and description and amount is not None:
+            rows.append(
+                {
+                    "fecha": date_val,
+                    "descripcion": description,
+                    "monto": float(amount),
+                    "confianza": float(item.get("confianza") or 0.6),
+                }
+            )
+    return pd.DataFrame(rows)
 
 
 def reconcile_ai_validation(
@@ -1198,6 +1224,7 @@ def process_folder(
     use_ai_ocr: bool = False,
     ocr_mode: str = "auto",
     use_ai_validation: bool = False,
+    use_ai_extraction: bool = False,
 ) -> Tuple[pd.DataFrame, List[DocumentMeta], List[Dict[str, str]], List[Dict[str, str]]]:
     metas = []
     logs = []
@@ -1253,7 +1280,8 @@ def process_folder(
                 )
             else:
                 df = extract_transactions_from_df(read_table_file(path))
-            if use_ai_validation and text:
+            ai_transactions: List[Dict[str, object]] = []
+            if text and (use_ai_extraction or use_ai_validation):
                 ai_transactions = ai_extract_transactions_from_text(
                     text,
                     provider=ai_provider,
@@ -1262,6 +1290,9 @@ def process_folder(
                     gemini_api_key=gemini_api_key,
                     gemini_model=gemini_model,
                 )
+            if use_ai_extraction and df.empty and ai_transactions:
+                df = ai_transactions_to_df(ai_transactions)
+            if use_ai_validation and text and not df.empty:
                 df, validation_logs = reconcile_ai_validation(df, ai_transactions)
                 for entry in validation_logs:
                     logs.append(
@@ -1479,6 +1510,11 @@ def main() -> None:
         help="Validar transacciones con IA a partir del texto OCR.",
     )
     parser.add_argument(
+        "--use-ai-extraction",
+        action="store_true",
+        help="Usar IA para extraer transacciones cuando no se detecten tablas.",
+    )
+    parser.add_argument(
         "--save-history",
         action="store_true",
         help="Guardar transacciones y documentos procesados en el histórico local.",
@@ -1499,6 +1535,7 @@ def main() -> None:
         use_ai_ocr=args.use_ai_ocr,
         ocr_mode=args.ocr_mode,
         use_ai_validation=args.use_ai_validation,
+        use_ai_extraction=args.use_ai_extraction,
     )
     if args.save_history:
         save_history(transactions, metas)
