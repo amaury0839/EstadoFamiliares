@@ -1112,11 +1112,15 @@ def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict
     for column in ("mes", "titular", "categoria"):
         if column not in pnl.columns:
             pnl[column] = ""
+    if "monto_base" not in pnl.columns:
+        pnl["monto_base"] = 0.0
     pnl = pnl.groupby(["mes", "titular", "categoria"], dropna=False)["monto_base"].sum().reset_index()
 
     for column in ("mes", "titular"):
         if column not in transactions.columns:
             transactions[column] = ""
+    if "monto_base" not in transactions.columns:
+        transactions["monto_base"] = 0.0
     cashflow = transactions.groupby(["mes", "titular"], dropna=False)["monto_base"].sum().reset_index()
 
     balance_rows = []
