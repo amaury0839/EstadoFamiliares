@@ -60,6 +60,32 @@ def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
         },
     }
     data = json.dumps(payload).encode("utf-8")
+    def list_models(base_url: str) -> list[str]:
+        request = urllib.request.Request(
+            f"{base_url}?key={api_key}",
+            headers={"Content-Type": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                body = response.read().decode("utf-8")
+        except urllib.error.HTTPError:
+            return []
+        except urllib.error.URLError:
+            return []
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            return []
+        models = payload.get("models", [])
+        names = [
+            entry.get("name", "").removeprefix("models/")
+            for entry in models
+            if isinstance(entry, dict)
+        ]
+        return [name for name in names if name]
+
+    endpoints = ["https://generativelanguage.googleapis.com/v1beta/models"]
     endpoints = [
         "https://generativelanguage.googleapis.com/v1beta/models",
         "https://generativelanguage.googleapis.com/v1/models",
@@ -82,6 +108,10 @@ def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
             last_error = f"Error HTTP {exc.code}: {detail}"
             if exc.code != 404:
                 return False, last_error
+            models = list_models(base_url)
+            if models:
+                suggestions = ", ".join(models[:6])
+                return False, f"{last_error} Modelos disponibles: {suggestions}"
         except urllib.error.URLError as exc:
             return False, f"Error de conexión: {exc.reason}"
     else:
