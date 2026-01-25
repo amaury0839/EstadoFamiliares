@@ -279,8 +279,6 @@ def upload_file(
             "fields": "id",
             "supportsAllDrives": True,
         }
-        if resolved_drive_id:
-            create_kwargs["driveId"] = resolved_drive_id
         service.files().create(**create_kwargs).execute()
         return True, None
     except HttpError as exc:
