@@ -86,6 +86,11 @@ def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
         ]
         return [name for name in names if name]
 
+    v1beta_endpoint = "https://generativelanguage.googleapis.com/v1beta/models"
+    v1_endpoint = "https://generativelanguage.googleapis.com/v1/models"
+    endpoints = [v1beta_endpoint]
+    if model.startswith("gemini-2"):
+        endpoints = [v1_endpoint, v1beta_endpoint]
     endpoints = ["https://generativelanguage.googleapis.com/v1beta/models"]
     endpoints = [
         "https://generativelanguage.googleapis.com/v1beta/models",
@@ -437,6 +442,7 @@ def render_connections_dialog() -> None:
     st.text_input(
         "Modelo Gemini",
         key="gemini_model",
+        help="Ejemplos: gemini-1.5-flash, gemini-2.0-flash",
         help="Ejemplo: gemini-1.5-flash",
     )
     if st.button("Probar conexión con Gemini", key="test_gemini_connection"):
