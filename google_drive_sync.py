@@ -72,6 +72,13 @@ def get_drive_service(delegate_subject: Optional[str] = None) -> Tuple[Optional[
 
 
 def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[str], Optional[str]]:
+    if not config.folder_id and not config.shared_drive_id and not config.delegate_subject:
+        return (
+            None,
+            "La cuenta de servicio no tiene cuota en Mi unidad. "
+            "Configura GOOGLE_DRIVE_SHARED_DRIVE_ID o GOOGLE_DRIVE_DELEGATE_SUBJECT "
+            "para continuar.",
+        )
     resolved_folder_id, shared_drive_id, error = _resolve_drive_context(
         service,
         config.folder_id,
@@ -111,10 +118,10 @@ def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[st
     if files:
         return files[0]["id"], None
     metadata = {"name": config.folder_name, "mimeType": "application/vnd.google-apps.folder"}
-    if shared_drive_id:
-        metadata["parents"] = [shared_drive_id]
     if config.shared_drive_id:
         metadata["parents"] = [config.shared_drive_id]
+    elif shared_drive_id:
+        metadata["parents"] = [shared_drive_id]
     create_kwargs = {
         "body": metadata,
         "fields": "id",
@@ -266,12 +273,15 @@ def upload_file(
             ).execute()
             return True, None
         metadata = {"name": filename, "parents": [folder_id]}
-        service.files().create(
-            body=metadata,
-            media_body=media,
-            fields="id",
-            supportsAllDrives=True,
-        ).execute()
+        create_kwargs = {
+            "body": metadata,
+            "media_body": media,
+            "fields": "id",
+            "supportsAllDrives": True,
+        }
+        if resolved_drive_id:
+            create_kwargs["driveId"] = resolved_drive_id
+        service.files().create(**create_kwargs).execute()
         return True, None
     except HttpError as exc:
         if exc.status_code == 403:
