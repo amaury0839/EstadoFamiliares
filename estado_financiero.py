@@ -46,7 +46,7 @@ INSTITUTION_RE = re.compile(
     re.IGNORECASE,
 )
 LAST4_RE = re.compile(r"(\*\*\*\*|\b)(\d{4})\b")
-CURRENCY_RE = re.compile(r"\b(USD|MXN|EUR)\b")
+CURRENCY_RE = re.compile(r"\b(USD|MXN|EUR|DOP)\b")
 DATE_RANGE_RE = re.compile(
     r"(\d{1,2}/\d{1,2}/\d{4})\s*(-|al)\s*(\d{1,2}/\d{1,2}/\d{4})"
 )
