@@ -1031,28 +1031,39 @@ def detect_internal_transfers(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict[str, pd.DataFrame]:
+    base_columns = {
+        "fecha": "",
+        "descripcion": "",
+        "monto": 0.0,
+        "moneda": "",
+        "tipo": "",
+        "categoria": "",
+        "subcategoria": "",
+        "confianza": 0.0,
+        "alternativas": "",
+        "validacion_ia": "",
+        "titular": "",
+        "cuenta": "",
+        "documento": "",
+        "es_duplicado": False,
+        "es_transferencia_interna": False,
+        "contraparte": "",
+        "monto_base": 0.0,
+    }
+
     if transactions.empty:
-        transactions = pd.DataFrame(columns=[
-            "fecha",
-            "descripcion",
-            "monto",
-            "moneda",
-            "tipo",
-            "categoria",
-            "subcategoria",
-            "confianza",
-            "alternativas",
-            "validacion_ia",
-            "titular",
-            "cuenta",
-            "documento",
-            "es_duplicado",
-            "es_transferencia_interna",
-            "contraparte",
-            "monto_base",
-        ])
+        transactions = pd.DataFrame(columns=base_columns.keys())
 
     transactions = transactions.copy()
+    for column, default in base_columns.items():
+        if column not in transactions.columns:
+            transactions[column] = default
+
+    if "monto_base" in transactions.columns and "monto" in transactions.columns:
+        monto_base = pd.to_numeric(transactions["monto_base"], errors="coerce")
+        monto = pd.to_numeric(transactions["monto"], errors="coerce")
+        transactions["monto_base"] = monto_base.fillna(monto).fillna(0.0)
+
     transactions["fecha"] = transactions["fecha"].astype(str)
     transactions["mes"] = transactions["fecha"].str.slice(0, 7)
     pnl = transactions[~transactions["es_transferencia_interna"]]
