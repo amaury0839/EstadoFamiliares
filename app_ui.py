@@ -27,13 +27,34 @@ from google_drive_sync import (
     resolve_folder_id,
     upload_file,
 )
+from config_store import (
+    create_user,
+    delete_secret,
+    delete_user,
+    get_secret,
+    get_user_count,
+    init_config_db,
+    list_secrets,
+    list_users,
+    set_secret,
+    update_user_password,
+    verify_user,
+)
 
 
 DEFAULT_USERNAME = "aangeles"
 DEFAULT_PASSWORD = "123angeles"
 
 
+def get_runtime_secret(name: str, default: str = "") -> str:
+    stored = get_secret(name)
+    if stored is not None and stored != "":
+        return stored
+    return os.getenv(name, default)
+
+
 def render_login() -> None:
+    init_config_db()
     st.sidebar.header("Acceso")
     st.sidebar.caption("Usa el usuario por defecto para ingresar.")
     with st.sidebar.form("login_form"):
@@ -41,12 +62,22 @@ def render_login() -> None:
         password = st.text_input("Clave", type="password")
         submitted = st.form_submit_button("Ingresar")
         if submitted:
-            if username == DEFAULT_USERNAME and password == DEFAULT_PASSWORD:
-                st.session_state["authenticated"] = True
-                st.sidebar.success("Acceso concedido.")
+            if get_user_count() > 0:
+                if verify_user(username, password):
+                    st.session_state["authenticated"] = True
+                    st.session_state["auth_user"] = username
+                    st.sidebar.success("Acceso concedido.")
+                else:
+                    st.session_state["authenticated"] = False
+                    st.sidebar.error("Usuario o clave incorrectos.")
             else:
-                st.session_state["authenticated"] = False
-                st.sidebar.error("Usuario o clave incorrectos.")
+                if username == DEFAULT_USERNAME and password == DEFAULT_PASSWORD:
+                    st.session_state["authenticated"] = True
+                    st.session_state["auth_user"] = username
+                    st.sidebar.success("Acceso concedido.")
+                else:
+                    st.session_state["authenticated"] = False
+                    st.sidebar.error("Usuario o clave incorrectos.")
 
 
 def hash_uploaded_files(uploaded_files: List) -> Dict[str, List[str]]:
@@ -59,11 +90,11 @@ def hash_uploaded_files(uploaded_files: List) -> Dict[str, List[str]]:
 
 def build_drive_config() -> DriveConfig:
     return DriveConfig(
-        folder_id=os.getenv("GOOGLE_DRIVE_FOLDER_ID") or None,
-        folder_name=os.getenv("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
-        db_name=os.getenv("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
-        shared_drive_id=os.getenv("GOOGLE_DRIVE_SHARED_DRIVE_ID") or None,
-        delegate_subject=os.getenv("GOOGLE_DRIVE_DELEGATE_SUBJECT") or None,
+        folder_id=get_runtime_secret("GOOGLE_DRIVE_FOLDER_ID") or None,
+        folder_name=get_runtime_secret("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
+        db_name=get_runtime_secret("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
+        shared_drive_id=get_runtime_secret("GOOGLE_DRIVE_SHARED_DRIVE_ID") or None,
+        delegate_subject=get_runtime_secret("GOOGLE_DRIVE_DELEGATE_SUBJECT") or None,
     )
 
 
@@ -145,12 +176,13 @@ def sync_drive_db(
     local_db_path: str,
     drive_status_placeholder,
     interval_seconds: int = 60,
+    force: bool = False,
 ) -> None:
     if not drive_enabled or not st.session_state.get("drive_ready"):
         return
     now = time.time()
     last_sync = st.session_state.get("drive_last_sync", 0.0)
-    if now - last_sync < interval_seconds:
+    if not force and now - last_sync < interval_seconds:
         return
     st.session_state["drive_last_sync"] = now
 
@@ -293,9 +325,6 @@ def ingest_uploaded_files(
     use_ai_extraction: bool,
     use_ai_ocr: bool,
     ocr_mode: str,
-    use_ai_ocr: bool,
-    ocr_mode: str,
-    use_ai_validation: bool,
     drive_enabled: bool,
     drive_config: DriveConfig,
     drive_status_placeholder,
@@ -319,11 +348,8 @@ def ingest_uploaded_files(
             gemini_model=gemini_model,
             use_ai_validation=use_ai_validation,
             use_ai_extraction=use_ai_extraction,
-            use_ai_ocr=use_ai_ocr,
-            ocr_mode=ocr_mode,
             use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
             ocr_mode=ocr_mode,
-            use_ai_validation=use_ai_validation,
         )
 
         counts = append_sqlite_history(
@@ -390,15 +416,18 @@ st.write("Carga archivos PDF/CSV/XLSX para generar el consolidado y detectar dup
 with st.sidebar:
     menu_option = st.radio(
         "Menú",
-        options=["Carga", "Transacciones"],
+        options=["Carga", "Transacciones", "Configuración"],
         index=0,
     )
     st.header("Configuración IA")
     use_ai = st.toggle("Usar IA para categorizar", value=True)
     ai_provider = st.selectbox("Proveedor IA", options=["OpenAI", "Gemini"], index=0)
-    default_key = os.getenv("OPENAI_API_KEY", "")
+    default_key = get_runtime_secret("OPENAI_API_KEY", "")
     api_key = st.text_input("OPENAI_API_KEY", value=default_key, type="password")
-    model = st.text_input("Modelo OpenAI", value="gpt-4o-mini")
+    model = st.text_input(
+        "Modelo OpenAI",
+        value=get_runtime_secret("OPENAI_MODEL", "gpt-4o-mini"),
+    )
     st.divider()
     st.subheader("OCR con Gemini")
     use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
@@ -407,9 +436,12 @@ with st.sidebar:
         options=["Auto (solo si falta texto)", "Forzar OCR IA"],
         index=0,
     )
-    gemini_default = os.getenv("GEMINI_API_KEY", "")
+    gemini_default = get_runtime_secret("GEMINI_API_KEY", "")
     gemini_api_key = st.text_input("GEMINI_API_KEY", value=gemini_default, type="password")
-    gemini_model = st.text_input("Modelo Gemini", value="gemini-1.5-flash")
+    gemini_model = st.text_input(
+        "Modelo Gemini",
+        value=get_runtime_secret("GEMINI_MODEL", "gemini-1.5-flash"),
+    )
     st.divider()
     st.subheader("Validación con IA")
     use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
@@ -421,7 +453,7 @@ with st.sidebar:
     st.header("Google Drive")
     drive_enabled = st.toggle(
         "Sincronizar base de datos",
-        value=os.getenv("GOOGLE_DRIVE_SYNC", "0") == "1",
+        value=get_runtime_secret("GOOGLE_DRIVE_SYNC", "0") == "1",
     )
     drive_config = build_drive_config()
     drive_folder_id = st.text_input(
@@ -531,9 +563,6 @@ if menu_option == "Carga":
                     use_ai_extraction=use_ai_extraction,
                     use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
                     ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
-                    use_ai_ocr=use_ai_ocr,
-                    ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
-                    use_ai_validation=use_ai_validation,
                     drive_enabled=drive_enabled,
                     drive_config=drive_config,
                     drive_status_placeholder=drive_status_placeholder,
@@ -873,3 +902,163 @@ if menu_option == "Transacciones":
                 f"Neto: {filtered['monto'].sum():,.2f}"
             )
         st.dataframe(filtered, use_container_width=True)
+
+if menu_option == "Configuración":
+    st.header("Configuración")
+    st.caption(
+        "Administra usuarios, secrets y sincronización bajo demanda desde esta consola."
+    )
+    tab_usuarios, tab_secrets, tab_sync = st.tabs(
+        ["Usuarios", "Secrets", "Sincronización"]
+    )
+
+    with tab_usuarios:
+        st.subheader("Usuarios")
+        usuarios = list_users()
+        if usuarios:
+            st.dataframe(pd.DataFrame(usuarios), use_container_width=True)
+        else:
+            st.info(
+                "No hay usuarios registrados. Usa el usuario por defecto y crea uno nuevo."
+            )
+        with st.form("crear_usuario"):
+            nuevo_usuario = st.text_input("Nuevo usuario")
+            nueva_clave = st.text_input("Clave", type="password")
+            nuevo_rol = st.selectbox("Rol", options=["admin", "lectura"], index=0)
+            crear = st.form_submit_button("Crear usuario")
+            if crear:
+                ok, message = create_user(nuevo_usuario, nueva_clave, role=nuevo_rol)
+                if ok:
+                    st.success(message)
+                else:
+                    st.error(message)
+
+        if usuarios:
+            with st.expander("Actualizar clave"):
+                usuario_reset = st.selectbox(
+                    "Usuario",
+                    options=[user["username"] for user in usuarios],
+                )
+                nueva_password = st.text_input("Nueva clave", type="password")
+                if st.button("Actualizar clave"):
+                    ok, message = update_user_password(usuario_reset, nueva_password)
+                    if ok:
+                        st.success(message)
+                    else:
+                        st.error(message)
+
+            with st.expander("Eliminar usuario"):
+                usuario_delete = st.selectbox(
+                    "Usuario a eliminar",
+                    options=[user["username"] for user in usuarios],
+                    key="delete_user_select",
+                )
+                confirmar = st.checkbox(
+                    "Confirmo que deseo eliminar este usuario.",
+                    key="confirm_delete_user",
+                )
+                if st.button("Eliminar usuario", disabled=not confirmar):
+                    ok, message = delete_user(usuario_delete)
+                    if ok:
+                        st.success(message)
+                    else:
+                        st.error(message)
+
+    with tab_secrets:
+        st.subheader("Secrets de la aplicación")
+        st.caption("Estos valores se guardan en la base local de configuración.")
+        secrets_guardados = list_secrets()
+        if secrets_guardados:
+            st.write("Secrets guardados:", ", ".join(secrets_guardados))
+
+        with st.form("secrets_form"):
+            openai_key = st.text_input(
+                "OPENAI_API_KEY",
+                value=get_runtime_secret("OPENAI_API_KEY", ""),
+                type="password",
+            )
+            openai_model = st.text_input(
+                "OPENAI_MODEL",
+                value=get_runtime_secret("OPENAI_MODEL", "gpt-4o-mini"),
+            )
+            gemini_key = st.text_input(
+                "GEMINI_API_KEY",
+                value=get_runtime_secret("GEMINI_API_KEY", ""),
+                type="password",
+            )
+            gemini_model = st.text_input(
+                "GEMINI_MODEL",
+                value=get_runtime_secret("GEMINI_MODEL", "gemini-1.5-flash"),
+            )
+            drive_sync = st.toggle(
+                "GOOGLE_DRIVE_SYNC",
+                value=get_runtime_secret("GOOGLE_DRIVE_SYNC", "0") == "1",
+            )
+            drive_folder_name = st.text_input(
+                "GOOGLE_DRIVE_FOLDER_NAME",
+                value=get_runtime_secret("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
+            )
+            drive_folder_id_value = st.text_input(
+                "GOOGLE_DRIVE_FOLDER_ID",
+                value=get_runtime_secret("GOOGLE_DRIVE_FOLDER_ID", ""),
+            )
+            drive_shared_id_value = st.text_input(
+                "GOOGLE_DRIVE_SHARED_DRIVE_ID",
+                value=get_runtime_secret("GOOGLE_DRIVE_SHARED_DRIVE_ID", ""),
+            )
+            drive_delegate = st.text_input(
+                "GOOGLE_DRIVE_DELEGATE_SUBJECT",
+                value=get_runtime_secret("GOOGLE_DRIVE_DELEGATE_SUBJECT", ""),
+            )
+            drive_db_name_value = st.text_input(
+                "GOOGLE_DRIVE_DB_NAME",
+                value=get_runtime_secret("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
+            )
+            drive_service_json = st.text_area(
+                "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON",
+                value=get_runtime_secret("GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", ""),
+                height=140,
+            )
+            drive_service_file = st.text_input(
+                "GOOGLE_DRIVE_SERVICE_ACCOUNT_FILE",
+                value=get_runtime_secret("GOOGLE_DRIVE_SERVICE_ACCOUNT_FILE", ""),
+            )
+            limpiar_vacios = st.checkbox("Eliminar secrets que queden vacíos", value=False)
+            guardar = st.form_submit_button("Guardar secrets")
+            if guardar:
+                updates = {
+                    "OPENAI_API_KEY": openai_key,
+                    "OPENAI_MODEL": openai_model,
+                    "GEMINI_API_KEY": gemini_key,
+                    "GEMINI_MODEL": gemini_model,
+                    "GOOGLE_DRIVE_SYNC": "1" if drive_sync else "0",
+                    "GOOGLE_DRIVE_FOLDER_NAME": drive_folder_name,
+                    "GOOGLE_DRIVE_FOLDER_ID": drive_folder_id_value,
+                    "GOOGLE_DRIVE_SHARED_DRIVE_ID": drive_shared_id_value,
+                    "GOOGLE_DRIVE_DELEGATE_SUBJECT": drive_delegate,
+                    "GOOGLE_DRIVE_DB_NAME": drive_db_name_value,
+                    "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON": drive_service_json,
+                    "GOOGLE_DRIVE_SERVICE_ACCOUNT_FILE": drive_service_file,
+                }
+                for key, value in updates.items():
+                    if limpiar_vacios and value.strip() == "":
+                        delete_secret(key)
+                    else:
+                        set_secret(key, value.strip())
+                st.success("Secrets actualizados.")
+
+    with tab_sync:
+        st.subheader("Sincronización bajo demanda")
+        st.caption("Forza la sincronización de la base local con Google Drive.")
+        if drive_enabled:
+            if st.button("Sincronizar ahora"):
+                sync_drive_db(
+                    drive_enabled=drive_enabled,
+                    drive_config=drive_config,
+                    local_db_path=local_db_path,
+                    drive_status_placeholder=drive_status_placeholder,
+                    interval_seconds=0,
+                    force=True,
+                )
+        else:
+            st.info("Activa Google Drive para sincronizar la base de datos.")
