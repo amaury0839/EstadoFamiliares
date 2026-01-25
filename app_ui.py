@@ -64,6 +64,7 @@ def build_drive_config() -> DriveConfig:
         folder_id=os.getenv("GOOGLE_DRIVE_FOLDER_ID") or None,
         folder_name=os.getenv("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
         db_name=os.getenv("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
+        shared_drive_id=os.getenv("GOOGLE_DRIVE_SHARED_DRIVE_ID") or None,
     )
 
 
@@ -251,6 +252,7 @@ def ingest_uploaded_files(
                     resolved_folder_id,
                     drive_config.db_name,
                     db_path,
+                    shared_drive_id=drive_config.shared_drive_id,
                 )
                 if ok:
                     drive_status_placeholder.success("BD actualizada en Google Drive.")
@@ -327,6 +329,11 @@ with st.sidebar:
         value=drive_config.folder_id or "",
         help="Opcional si ya existe la carpeta en Drive.",
     )
+    drive_shared_id = st.text_input(
+        "GOOGLE_DRIVE_SHARED_DRIVE_ID",
+        value=drive_config.shared_drive_id or "",
+        help="Usa el ID de una unidad compartida si tu cuenta de servicio no tiene cuota.",
+    )
     drive_db_name = st.text_input("Nombre de la BD", value=drive_config.db_name)
     drive_status_placeholder = st.empty()
 
@@ -334,6 +341,7 @@ drive_config = DriveConfig(
     folder_id=drive_folder_id or None,
     folder_name=drive_config.folder_name,
     db_name=drive_db_name.strip() or drive_config.db_name,
+    shared_drive_id=drive_shared_id or None,
 )
 local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 guardar_historico = True
@@ -348,7 +356,12 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
         else:
             st.session_state["drive_folder_id"] = resolved_folder_id
             st.session_state["drive_ready"] = True
-            file_id = find_file_in_folder(service, resolved_folder_id, drive_config.db_name)
+            file_id = find_file_in_folder(
+                service,
+                resolved_folder_id,
+                drive_config.db_name,
+                shared_drive_id=drive_config.shared_drive_id,
+            )
             if file_id:
                 ok, download_error = download_file(service, file_id, local_db_path)
                 if ok:

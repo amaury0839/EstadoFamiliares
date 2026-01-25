@@ -155,6 +155,7 @@ def build_drive_config() -> DriveConfig:
         folder_id=get_secret_value("GOOGLE_DRIVE_FOLDER_ID") or None,
         folder_name=get_secret_value("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
         db_name=get_secret_value("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
+        shared_drive_id=get_secret_value("GOOGLE_DRIVE_SHARED_DRIVE_ID") or None,
     )
 
 
@@ -337,6 +338,7 @@ def ingest_uploaded_files(
                     resolved_folder_id,
                     drive_config.db_name,
                     db_path,
+                    shared_drive_id=drive_config.shared_drive_id,
                 )
                 if ok:
                     drive_status_placeholder.success("BD actualizada en Google Drive.")
@@ -496,6 +498,7 @@ def render_connections_dialog() -> None:
     st.subheader("Google Drive")
     st.caption("La configuración se lee desde los secrets del entorno.")
     st.code("GOOGLE_DRIVE_FOLDER_ID", language="text")
+    st.code("GOOGLE_DRIVE_SHARED_DRIVE_ID", language="text")
     st.code("GOOGLE_DRIVE_DB_NAME", language="text")
     st.code("GOOGLE_DRIVE_SYNC", language="text")
     if st.button("Probar conexión con Google Drive", key="test_drive_connection"):
@@ -589,6 +592,7 @@ drive_config = DriveConfig(
     folder_id=resolved_drive_folder_id or drive_config.folder_id,
     folder_name=drive_config.folder_name,
     db_name=drive_config.db_name,
+    shared_drive_id=drive_config.shared_drive_id,
 )
 local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 
@@ -604,12 +608,14 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
                     folder_id=resolved_folder_id,
                     folder_name=drive_config.folder_name,
                     db_name=drive_config.db_name,
+                    shared_drive_id=drive_config.shared_drive_id,
                 )
             st.session_state["drive_ready"] = True
             file_id = find_file_in_folder(
                 service,
                 drive_config.folder_id or "",
                 drive_config.db_name,
+                shared_drive_id=drive_config.shared_drive_id,
             )
             if file_id:
                 ok, download_error = download_file(service, file_id, local_db_path)
@@ -776,6 +782,7 @@ if st.button("Generar estado financiero", type="primary"):
                                 resolved_folder_id,
                                 drive_config.db_name,
                                 local_db_path,
+                                shared_drive_id=drive_config.shared_drive_id,
                             )
                             if ok:
                                 st.success("BD guardada en Google Drive.")

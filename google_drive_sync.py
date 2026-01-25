@@ -19,6 +19,7 @@ class DriveConfig:
     folder_id: Optional[str]
     folder_name: str
     db_name: str
+    shared_drive_id: Optional[str] = None
 
 
 def load_service_account_info() -> Tuple[Optional[dict], Optional[str]]:
@@ -73,20 +74,55 @@ def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[st
         "mimeType='application/vnd.google-apps.folder' "
         f"and name='{config.folder_name}' and trashed=false"
     )
-    response = service.files().list(q=query, fields="files(id, name)", pageSize=1).execute()
+    list_kwargs = {
+        "q": query,
+        "fields": "files(id, name)",
+        "pageSize": 1,
+        "supportsAllDrives": True,
+        "includeItemsFromAllDrives": True,
+    }
+    if config.shared_drive_id:
+        list_kwargs.update(
+            {
+                "corpora": "drive",
+                "driveId": config.shared_drive_id,
+            }
+        )
+    response = service.files().list(**list_kwargs).execute()
     files = response.get("files", [])
     if files:
         return files[0]["id"], None
     metadata = {"name": config.folder_name, "mimeType": "application/vnd.google-apps.folder"}
-    created = service.files().create(body=metadata, fields="id").execute()
+    create_kwargs = {
+        "body": metadata,
+        "fields": "id",
+        "supportsAllDrives": True,
+    }
+    if config.shared_drive_id:
+        create_kwargs["driveId"] = config.shared_drive_id
+    created = service.files().create(**create_kwargs).execute()
     return created.get("id"), None
 
 
-def find_file_in_folder(service: object, folder_id: str, filename: str) -> Optional[str]:
-    query = (
-        f"'{folder_id}' in parents and name='{filename}' and trashed=false"
-    )
-    response = service.files().list(q=query, fields="files(id, name)", pageSize=1).execute()
+def find_file_in_folder(
+    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
+) -> Optional[str]:
+    query = f"'{folder_id}' in parents and name='{filename}' and trashed=false"
+    list_kwargs = {
+        "q": query,
+        "fields": "files(id, name)",
+        "pageSize": 1,
+        "supportsAllDrives": True,
+        "includeItemsFromAllDrives": True,
+    }
+    if shared_drive_id:
+        list_kwargs.update(
+            {
+                "corpora": "drive",
+                "driveId": shared_drive_id,
+            }
+        )
+    response = service.files().list(**list_kwargs).execute()
     files = response.get("files", [])
     if not files:
         return None
@@ -94,7 +130,7 @@ def find_file_in_folder(service: object, folder_id: str, filename: str) -> Optio
 
 
 def download_file(service: object, file_id: str, target_path: str) -> Tuple[bool, Optional[str]]:
-    request = service.files().get_media(fileId=file_id)
+    request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
     with io.FileIO(target_path, "wb") as handle:
         downloader = MediaIoBaseDownload(handle, request)
         done = False
@@ -103,21 +139,48 @@ def download_file(service: object, file_id: str, target_path: str) -> Tuple[bool
     return True, None
 
 
+def _format_quota_error(exc: HttpError) -> str:
+    message = (
+        "Error al subir a Google Drive: la cuenta de servicio no tiene cuota en Mi unidad. "
+        "Usa una unidad compartida (shared drive) o delegación OAuth. "
+        "Configura GOOGLE_DRIVE_SHARED_DRIVE_ID si trabajas con una unidad compartida."
+    )
+    return f"{message} Detalle: {exc}"
+
+
 def upload_file(
     service: object,
     folder_id: str,
     filename: str,
     local_path: str,
     mime_type: str = "application/x-sqlite3",
+    shared_drive_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
-    file_id = find_file_in_folder(service, folder_id, filename)
+    file_id = find_file_in_folder(service, folder_id, filename, shared_drive_id)
     media = MediaFileUpload(local_path, mimetype=mime_type, resumable=False)
     try:
         if file_id:
-            service.files().update(fileId=file_id, media_body=media).execute()
+            service.files().update(
+                fileId=file_id,
+                media_body=media,
+                supportsAllDrives=True,
+            ).execute()
             return True, None
         metadata = {"name": filename, "parents": [folder_id]}
-        service.files().create(body=metadata, media_body=media, fields="id").execute()
+        service.files().create(
+            body=metadata,
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        ).execute()
         return True, None
     except HttpError as exc:
+        if exc.status_code == 403:
+            try:
+                payload = json.loads(exc.content.decode("utf-8"))
+                errors = payload.get("error", {}).get("errors", [])
+            except (json.JSONDecodeError, AttributeError):
+                errors = []
+            if any(error.get("reason") == "storageQuotaExceeded" for error in errors):
+                return False, _format_quota_error(exc)
         return False, f"Error al subir a Google Drive: {exc}"
