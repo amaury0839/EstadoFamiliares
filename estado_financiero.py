@@ -1031,6 +1031,12 @@ def detect_internal_transfers(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict[str, pd.DataFrame]:
+    transactions = transactions.copy()
+    if not transactions.empty:
+        transactions.columns = [
+            column.strip() if isinstance(column, str) else column
+            for column in transactions.columns
+        ]
     required_columns = {
         "fecha": "",
         "descripcion": "",
@@ -1083,7 +1089,6 @@ def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict
     if transactions.empty:
         transactions = pd.DataFrame(columns=base_columns.keys())
 
-    transactions = transactions.copy()
     for column, default in base_columns.items():
         if column not in transactions.columns:
             transactions[column] = default
@@ -1095,6 +1100,14 @@ def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict
 
     transactions["fecha"] = transactions["fecha"].astype(str)
     transactions["mes"] = transactions["fecha"].str.slice(0, 7)
+    for column, default in {
+        "mes": "",
+        "titular": "",
+        "categoria": "",
+        "monto_base": 0.0,
+    }.items():
+        if column not in transactions.columns:
+            transactions[column] = default
     pnl = transactions[~transactions["es_transferencia_interna"]]
     pnl = pnl.groupby(["mes", "titular", "categoria"], dropna=False)["monto_base"].sum().reset_index()
 
