@@ -68,6 +68,15 @@ def get_drive_service() -> Tuple[Optional[object], Optional[str]]:
 
 
 def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[str], Optional[str]]:
+    resolved_folder_id, shared_drive_id, error = _resolve_drive_context(
+        service,
+        config.folder_id,
+        config.shared_drive_id,
+    )
+    if error:
+        return None, error
+    if resolved_folder_id:
+        return resolved_folder_id, None
     if config.folder_id:
         return config.folder_id, None
     if config.shared_drive_id:
@@ -143,6 +152,45 @@ def _normalize_shared_drive_id(
     return None
 
 
+def _resolve_drive_context(
+    service: object,
+    folder_id: Optional[str],
+    shared_drive_id: Optional[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    inferred_from_folder = None
+    if folder_id:
+        inferred_from_folder = _infer_shared_drive_id(service, folder_id)
+    inferred_from_shared = None
+    if shared_drive_id:
+        inferred_from_shared = _infer_shared_drive_id(service, shared_drive_id)
+
+    resolved_folder_id = folder_id
+    resolved_drive_id = None
+
+    if inferred_from_shared and not folder_id:
+        resolved_folder_id = shared_drive_id
+        resolved_drive_id = inferred_from_shared
+    elif inferred_from_shared and inferred_from_folder:
+        if inferred_from_shared != inferred_from_folder:
+            return (
+                None,
+                None,
+                "GOOGLE_DRIVE_FOLDER_ID no pertenece a la unidad compartida indicada.",
+            )
+
+    if not resolved_drive_id:
+        resolved_drive_id = inferred_from_folder or inferred_from_shared
+
+    if not resolved_drive_id and shared_drive_id:
+        resolved_drive_id = shared_drive_id
+
+    return resolved_folder_id, resolved_drive_id, None
+
+
+def find_file_in_folder(
+    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
+) -> Optional[str]:
+    _, resolved_drive_id, _ = _resolve_drive_context(service, folder_id, shared_drive_id)
 def find_file_in_folder(
     service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
 ) -> Optional[str]:
@@ -200,6 +248,9 @@ def upload_file(
     mime_type: str = "application/x-sqlite3",
     shared_drive_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
+    _, resolved_drive_id, error = _resolve_drive_context(service, folder_id, shared_drive_id)
+    if error:
+        return False, error
     resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
     resolved_drive_id = shared_drive_id or _infer_shared_drive_id(service, folder_id)
     try:
