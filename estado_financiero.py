@@ -301,6 +301,13 @@ def normalize_amount(value: str) -> Optional[float]:
         negative = True
         raw = raw[1:-1]
     cleaned = re.sub(r"[^0-9,.-]", "", raw)
+    if "," in cleaned and "." in cleaned:
+        last_comma = cleaned.rfind(",")
+        last_dot = cleaned.rfind(".")
+        if last_comma > last_dot:
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
     if cleaned.count(",") > 1 and "." not in cleaned:
         cleaned = cleaned.replace(",", "")
     if cleaned.count(",") == 1 and cleaned.count(".") == 0:
@@ -310,6 +317,18 @@ def normalize_amount(value: str) -> Optional[float]:
         return -abs(amount) if negative else amount
     except ValueError:
         return None
+
+
+def extract_amount_from_description(description: str) -> Optional[float]:
+    if not description:
+        return None
+    match = re.search(
+        r"([-+]?\(?\$?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})\)?-?)\s*$",
+        description,
+    )
+    if not match:
+        return None
+    return normalize_amount(match.group(1))
 
 
 def infer_year_from_meta(meta: "DocumentMeta") -> Optional[int]:
@@ -583,6 +602,10 @@ def extract_transactions_from_df(df: pd.DataFrame) -> pd.DataFrame:
                 amount = -abs(debit)
             elif credit not in (None, 0):
                 amount = abs(credit)
+        if amount in (None, 0) and description:
+            extracted_amount = extract_amount_from_description(description)
+            if extracted_amount not in (None, 0):
+                amount = extracted_amount
         if date_val and description and amount is not None:
             rows.append({
                 "fecha": date_val,
