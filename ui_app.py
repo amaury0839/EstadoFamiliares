@@ -1,6 +1,8 @@
+import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -13,7 +15,12 @@ from urllib.parse import quote
 import pandas as pd
 import streamlit as st
 
-from estado_financiero import HISTORY_DIR, build_outputs, process_folder
+from estado_financiero import (
+    HISTORY_DIR,
+    build_outputs,
+    prepare_history_transactions,
+    process_folder,
+)
 from google_drive_sync import (
     DriveConfig,
     download_file,
@@ -333,6 +340,57 @@ def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return conn.execute(query, (table_name,)).fetchone() is not None
 
 
+def append_sqlite_history(
+    db_path: str,
+    transactions: pd.DataFrame,
+    metas: list,
+    duplicated_docs: list[dict[str, str]],
+    logs: list[dict[str, str]],
+) -> dict[str, int]:
+    history_transactions = prepare_history_transactions(transactions)
+    if history_transactions.empty and not metas:
+        return {"transacciones": 0, "documentos": 0}
+
+    with sqlite3.connect(db_path) as conn:
+        existing_ids: set[str] = set()
+        if table_exists(conn, "transacciones"):
+            existing_ids = set(pd.read_sql("SELECT id FROM transacciones", conn)["id"])
+        new_transactions = history_transactions
+        if existing_ids:
+            new_transactions = history_transactions[
+                ~history_transactions["id"].isin(existing_ids)
+            ]
+
+        if not new_transactions.empty:
+            new_transactions.to_sql(
+                "transacciones",
+                conn,
+                if_exists="append" if existing_ids else "replace",
+                index=False,
+            )
+
+        documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
+        if not documentos_df.empty:
+            if table_exists(conn, "documentos"):
+                existing_docs = pd.read_sql("SELECT * FROM documentos", conn)
+                documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
+                documentos_df = documentos_df.drop_duplicates(subset=["hash", "path"])
+            documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
+
+        if duplicated_docs:
+            dup_df = pd.DataFrame(duplicated_docs)
+            dup_df.to_sql("documentos_duplicados", conn, if_exists="append", index=False)
+
+        if logs:
+            log_df = pd.DataFrame(logs)
+            log_df.to_sql("logs", conn, if_exists="append", index=False)
+
+    return {
+        "transacciones": int(new_transactions.shape[0]) if not new_transactions.empty else 0,
+        "documentos": int(documentos_df.shape[0]) if not documentos_df.empty else 0,
+    }
+
+
 def load_transactions_db(db_path: str) -> pd.DataFrame:
     if not os.path.exists(db_path):
         return pd.DataFrame()
@@ -340,6 +398,10 @@ def load_transactions_db(db_path: str) -> pd.DataFrame:
         if not table_exists(conn, "transacciones"):
             return pd.DataFrame()
         return pd.read_sql("SELECT * FROM transacciones", conn)
+
+
+def hash_uploaded_file(file) -> str:
+    return hashlib.sha256(file.getbuffer().tobytes()).hexdigest()
 
 
 def build_monthly_summary(transactions: pd.DataFrame) -> pd.DataFrame:
@@ -410,6 +472,7 @@ def run_processing_job(
     transactions, metas, duplicated_docs, logs = process_folder(
         str(job_dir),
         str(output_path),
+        use_ai=use_ai,
         ai_provider="gemini",
         gemini_api_key=gemini_api_key or None,
         gemini_model=gemini_model,
@@ -428,6 +491,18 @@ def run_processing_job(
         "transactions_count": int(transactions.shape[0]) if not transactions.empty else 0,
         "documents_count": len(metas),
     }
+
+
+def ingest_uploaded_files(
+    uploaded_files: list,
+    db_path: str,
+    gemini_api_key: str,
+    gemini_model: str,
+    use_ai: bool,
+    use_ai_ocr: bool,
+    ocr_mode: str,
+    use_ai_validation: bool,
+    use_ai_extraction: bool,
     drive_enabled: bool,
     drive_config: DriveConfig,
     drive_status_placeholder,
@@ -822,6 +897,7 @@ if menu_option == "Carga":
 
     st.markdown("## Opciones de IA")
     st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
+    use_ai = st.toggle("Usar IA para categorizar transacciones", value=True)
     ai_col1, ai_col2, ai_col3, ai_col4 = st.columns(4)
     with ai_col1:
         use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
@@ -838,25 +914,6 @@ if menu_option == "Carga":
             "Extraer transacciones con IA",
             value=True,
         )
-st.markdown("## Opciones de IA")
-st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
-use_ai = st.toggle("Usar IA para categorizar transacciones", value=True)
-ai_col1, ai_col2, ai_col3, ai_col4 = st.columns(4)
-with ai_col1:
-    use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
-with ai_col2:
-    ocr_mode_label = st.selectbox(
-        "Modo OCR IA",
-        options=["Auto (solo si falta texto)", "Forzar OCR IA"],
-        index=0,
-    )
-with ai_col3:
-    use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
-with ai_col4:
-    use_ai_extraction = st.toggle(
-        "Extraer transacciones con IA",
-        value=True,
-    )
 
     st.markdown("## Centro de carga")
     upload_col, config_col = st.columns([2, 1])
@@ -926,6 +983,7 @@ with ai_col4:
                     sanitized_name,
                     gemini_api_key,
                     gemini_model,
+                    use_ai,
                     use_ai_ocr,
                     "force" if "Forzar" in ocr_mode_label else "auto",
                     use_ai_validation,
@@ -964,57 +1022,6 @@ with ai_col4:
                 service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
                 if error:
                     st.warning(f"No se pudo conectar a Drive: {error}")
-if uploaded_files:
-    st.markdown("### Archivos listos para procesar")
-    st.caption("Revisa los documentos antes de lanzar el procesamiento.")
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    for file in uploaded_files:
-        st.write(f"✅ {file.name}")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-st.markdown("## Generación del estado financiero")
-st.caption("Inicia el procesamiento cuando la lista de archivos esté completa.")
-if st.button("Generar estado financiero", type="primary"):
-    if not uploaded_files:
-        st.warning("Sube al menos un documento para continuar.")
-    else:
-        sanitized_name = output_name.strip() or "EstadoFinanciero.xlsx"
-        if not sanitized_name.lower().endswith(".xlsx"):
-            sanitized_name = f"{sanitized_name}.xlsx"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            seen_names = set()
-            for file in uploaded_files:
-                original = Path(file.name)
-                suffix = original.suffix.lower()
-                if suffix not in ALLOWED_EXTENSIONS:
-                    continue
-                candidate = original.name
-                index = 1
-                while candidate in seen_names:
-                    candidate = f"{original.stem}_{index}{original.suffix}"
-                    index += 1
-                seen_names.add(candidate)
-                dest = tmp_path / candidate
-                dest.write_bytes(file.getbuffer())
-
-            output_path = tmp_path / sanitized_name
-            with st.spinner("Procesando documentos..."):
-                try:
-                    transactions, metas, duplicated_docs, logs = process_folder(
-                        str(tmp_path),
-                        str(output_path),
-                        use_ai=use_ai,
-                        ai_provider="gemini",
-                        gemini_api_key=gemini_api_key or None,
-                        gemini_model=gemini_model,
-                        use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
-                        ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
-                        use_ai_validation=use_ai_validation,
-                        use_ai_extraction=use_ai_extraction,
-                    )
-                except Exception as exc:
-                    st.error(f"No se pudo generar el archivo: {exc}")
                 else:
                     ok, upload_error = upload_file(
                         service,
@@ -1028,52 +1035,14 @@ if st.button("Generar estado financiero", type="primary"):
                         st.success("BD guardada en Google Drive.")
                     elif upload_error:
                         st.warning(upload_error)
-        st.download_button(
-            "Descargar Excel",
-            data=output_path.read_bytes(),
-            file_name=output_path.name,
-            mime=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-                    if drive_enabled and os.path.exists(local_db_path):
-                        st.download_button(
-                            "Descargar BD (SQLite)",
-                            data=Path(local_db_path).read_bytes(),
-                            file_name=drive_config.db_name,
-                            mime="application/octet-stream",
-                        )
 
-if uploaded_files:
-    st.markdown("### Archivos listos para procesar")
-    st.caption("Los archivos se leen automáticamente y se cargan a la BD.")
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    current_hashes = {hash_uploaded_file(file): file for file in uploaded_files}
-    for file in uploaded_files:
-        st.write(f"✅ {file.name}")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    processed_hashes = st.session_state.get("processed_hashes", set())
-    new_hashes = [digest for digest in current_hashes if digest not in processed_hashes]
-    if new_hashes:
-        new_files = [current_hashes[digest] for digest in new_hashes]
-        with st.spinner("Procesando nuevos archivos y cargando en la BD..."):
-            nuevos, documentos = ingest_uploaded_files(
-                new_files,
-                local_db_path,
-                gemini_api_key,
-                gemini_model,
-                use_ai,
-                use_ai_ocr,
-                "force" if "Forzar" in ocr_mode_label else "auto",
-                use_ai_validation,
-                use_ai_extraction,
-                drive_enabled,
-                drive_config,
-                drive_status_placeholder,
+        if output_path.exists():
+            st.download_button(
+                "Descargar Excel",
+                data=output_path.read_bytes(),
+                file_name=output_path.name,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
-        st.session_state["processed_hashes"] = processed_hashes.union(new_hashes)
-        st.success(
-            "Archivos procesados. "
-            f"Nuevas transacciones: {nuevos} · Documentos registrados: {documentos}."
-        )
         if summary_path.exists():
             st.download_button(
                 "Descargar resumen",
