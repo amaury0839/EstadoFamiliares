@@ -68,46 +68,19 @@ def get_drive_service() -> Tuple[Optional[object], Optional[str]]:
 
 
 def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[str], Optional[str]]:
-    if config.folder_id:
-        return config.folder_id, None
+    resolved_folder_id, shared_drive_id, error = _resolve_drive_context(
+        service,
+        config.folder_id,
+        config.shared_drive_id,
+    )
+    if error:
+        return None, error
+    if resolved_folder_id:
+        return resolved_folder_id, None
     query = (
         "mimeType='application/vnd.google-apps.folder' "
         f"and name='{config.folder_name}' and trashed=false"
     )
-    list_kwargs = {
-        "q": query,
-        "fields": "files(id, name)",
-        "pageSize": 1,
-        "supportsAllDrives": True,
-        "includeItemsFromAllDrives": True,
-    }
-    if config.shared_drive_id:
-        list_kwargs.update(
-            {
-                "corpora": "drive",
-                "driveId": config.shared_drive_id,
-            }
-        )
-    response = service.files().list(**list_kwargs).execute()
-    files = response.get("files", [])
-    if files:
-        return files[0]["id"], None
-    metadata = {"name": config.folder_name, "mimeType": "application/vnd.google-apps.folder"}
-    create_kwargs = {
-        "body": metadata,
-        "fields": "id",
-        "supportsAllDrives": True,
-    }
-    if config.shared_drive_id:
-        create_kwargs["driveId"] = config.shared_drive_id
-    created = service.files().create(**create_kwargs).execute()
-    return created.get("id"), None
-
-
-def find_file_in_folder(
-    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
-) -> Optional[str]:
-    query = f"'{folder_id}' in parents and name='{filename}' and trashed=false"
     list_kwargs = {
         "q": query,
         "fields": "files(id, name)",
@@ -120,6 +93,108 @@ def find_file_in_folder(
             {
                 "corpora": "drive",
                 "driveId": shared_drive_id,
+            }
+        )
+    response = service.files().list(**list_kwargs).execute()
+    files = response.get("files", [])
+    if files:
+        return files[0]["id"], None
+    metadata = {"name": config.folder_name, "mimeType": "application/vnd.google-apps.folder"}
+    if shared_drive_id:
+        metadata["parents"] = [shared_drive_id]
+    create_kwargs = {
+        "body": metadata,
+        "fields": "id",
+        "supportsAllDrives": True,
+    }
+    if shared_drive_id:
+        create_kwargs["driveId"] = shared_drive_id
+    created = service.files().create(**create_kwargs).execute()
+    return created.get("id"), None
+
+
+def _infer_shared_drive_id(service: object, folder_id: str) -> Optional[str]:
+    try:
+        response = (
+            service.files()
+            .get(fileId=folder_id, fields="driveId", supportsAllDrives=True)
+            .execute()
+        )
+    except HttpError:
+        return None
+    drive_id = response.get("driveId")
+    if isinstance(drive_id, str) and drive_id.strip():
+        return drive_id
+    return None
+
+
+def _normalize_shared_drive_id(
+    service: object,
+    shared_drive_id: Optional[str],
+    folder_id: Optional[str],
+) -> Optional[str]:
+    if shared_drive_id:
+        inferred = _infer_shared_drive_id(service, shared_drive_id)
+        if inferred:
+            return inferred
+        return shared_drive_id
+    if folder_id:
+        return _infer_shared_drive_id(service, folder_id)
+    return None
+
+
+def _resolve_drive_context(
+    service: object,
+    folder_id: Optional[str],
+    shared_drive_id: Optional[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    inferred_from_folder = None
+    if folder_id:
+        inferred_from_folder = _infer_shared_drive_id(service, folder_id)
+    inferred_from_shared = None
+    if shared_drive_id:
+        inferred_from_shared = _infer_shared_drive_id(service, shared_drive_id)
+
+    resolved_folder_id = folder_id
+    resolved_drive_id = None
+
+    if inferred_from_shared and not folder_id:
+        resolved_folder_id = shared_drive_id
+        resolved_drive_id = inferred_from_shared
+    elif inferred_from_shared and inferred_from_folder:
+        if inferred_from_shared != inferred_from_folder:
+            return (
+                None,
+                None,
+                "GOOGLE_DRIVE_FOLDER_ID no pertenece a la unidad compartida indicada.",
+            )
+
+    if not resolved_drive_id:
+        resolved_drive_id = inferred_from_folder or inferred_from_shared
+
+    if not resolved_drive_id and shared_drive_id:
+        resolved_drive_id = shared_drive_id
+
+    return resolved_folder_id, resolved_drive_id, None
+
+
+def find_file_in_folder(
+    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
+) -> Optional[str]:
+    _, resolved_drive_id, _ = _resolve_drive_context(service, folder_id, shared_drive_id)
+    query = f"'{folder_id}' in parents and name='{filename}' and trashed=false"
+    list_kwargs = {
+        "q": query,
+        "fields": "files(id, name)",
+        "pageSize": 1,
+        "supportsAllDrives": True,
+        "includeItemsFromAllDrives": True,
+    }
+    if resolved_drive_id:
+        list_kwargs.update(
+            {
+                "corpora": "drive",
+                "driveId": resolved_drive_id,
             }
         )
     response = service.files().list(**list_kwargs).execute()
@@ -156,8 +231,11 @@ def upload_file(
     mime_type: str = "application/x-sqlite3",
     shared_drive_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
+    _, resolved_drive_id, error = _resolve_drive_context(service, folder_id, shared_drive_id)
+    if error:
+        return False, error
     try:
-        file_id = find_file_in_folder(service, folder_id, filename, shared_drive_id)
+        file_id = find_file_in_folder(service, folder_id, filename, resolved_drive_id)
     except HttpError as exc:
         return False, f"Error al buscar el archivo en Google Drive: {exc}"
     media = MediaFileUpload(local_path, mimetype=mime_type, resumable=False)
