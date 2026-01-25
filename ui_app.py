@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sqlite3
@@ -9,7 +10,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from estado_financiero import build_outputs, process_folder
+from estado_financiero import HISTORY_DIR, build_outputs, prepare_history_transactions, process_folder
 from google_drive_sync import (
     DriveConfig,
     download_file,
@@ -121,6 +122,132 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[object | None, st
     if error:
         return None, error, ""
     return service, None, folder_id or ""
+
+
+def get_local_db_path(drive_enabled: bool, drive_db_name: str) -> str:
+    if drive_enabled:
+        return os.path.join(tempfile.gettempdir(), drive_db_name)
+    os.makedirs(HISTORY_DIR, exist_ok=True)
+    return os.path.join(HISTORY_DIR, drive_db_name)
+
+
+def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    query = "SELECT name FROM sqlite_master WHERE type='table' AND name=?"
+    return conn.execute(query, (table_name,)).fetchone() is not None
+
+
+def append_sqlite_history(
+    db_path: str,
+    transactions: pd.DataFrame,
+    metas: list,
+    duplicated_docs: list[dict[str, str]],
+    logs: list[dict[str, str]],
+) -> dict[str, int]:
+    history_transactions = prepare_history_transactions(transactions)
+    if history_transactions.empty and not metas:
+        return {"transacciones": 0, "documentos": 0}
+
+    with sqlite3.connect(db_path) as conn:
+        existing_ids: set[str] = set()
+        if table_exists(conn, "transacciones"):
+            existing_ids = set(pd.read_sql("SELECT id FROM transacciones", conn)["id"])
+        new_transactions = history_transactions
+        if existing_ids:
+            new_transactions = history_transactions[
+                ~history_transactions["id"].isin(existing_ids)
+            ]
+
+        if not new_transactions.empty:
+            new_transactions.to_sql(
+                "transacciones",
+                conn,
+                if_exists="append" if existing_ids else "replace",
+                index=False,
+            )
+
+        documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
+        if not documentos_df.empty:
+            if table_exists(conn, "documentos"):
+                existing_docs = pd.read_sql("SELECT * FROM documentos", conn)
+                documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
+                documentos_df = documentos_df.drop_duplicates(subset=["hash", "path"])
+            documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
+
+        if duplicated_docs:
+            dup_df = pd.DataFrame(duplicated_docs)
+            dup_df.to_sql("documentos_duplicados", conn, if_exists="append", index=False)
+
+        if logs:
+            log_df = pd.DataFrame(logs)
+            log_df.to_sql("logs", conn, if_exists="append", index=False)
+
+    return {
+        "transacciones": int(new_transactions.shape[0]) if not new_transactions.empty else 0,
+        "documentos": int(documentos_df.shape[0]) if not documentos_df.empty else 0,
+    }
+
+
+def load_transactions_db(db_path: str) -> pd.DataFrame:
+    if not os.path.exists(db_path):
+        return pd.DataFrame()
+    with sqlite3.connect(db_path) as conn:
+        if not table_exists(conn, "transacciones"):
+            return pd.DataFrame()
+        return pd.read_sql("SELECT * FROM transacciones", conn)
+
+
+def hash_uploaded_file(file) -> str:
+    return hashlib.sha256(file.getbuffer().tobytes()).hexdigest()
+
+
+def ingest_uploaded_files(
+    uploaded_files: list,
+    db_path: str,
+    gemini_api_key: str,
+    gemini_model: str,
+    drive_enabled: bool,
+    drive_config: DriveConfig,
+    drive_status_placeholder,
+) -> tuple[int, int]:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        for file in uploaded_files:
+            dest = tmp_path / file.name
+            dest.write_bytes(file.getbuffer())
+
+        output_path = tmp_path / "EstadoFinanciero.xlsx"
+        transactions, metas, duplicated_docs, logs = process_folder(
+            str(tmp_path),
+            str(output_path),
+            gemini_api_key=gemini_api_key or None,
+            gemini_model=gemini_model,
+        )
+
+        counts = append_sqlite_history(
+            db_path,
+            transactions,
+            metas,
+            duplicated_docs,
+            logs,
+        )
+
+        if drive_enabled and os.path.exists(db_path) and st.session_state.get("drive_ready"):
+            service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+            if error:
+                drive_status_placeholder.warning(f"No se pudo conectar a Drive: {error}")
+            else:
+                ok, upload_error = upload_file(
+                    service,
+                    resolved_folder_id,
+                    drive_config.db_name,
+                    db_path,
+                )
+                if ok:
+                    drive_status_placeholder.success("BD actualizada en Google Drive.")
+                elif upload_error:
+                    drive_status_placeholder.warning(upload_error)
+
+    return counts["transacciones"], counts["documentos"]
 
 
 def apply_theme() -> None:
@@ -315,6 +442,8 @@ if "drive_db_name" not in st.session_state:
         "GOOGLE_DRIVE_DB_NAME",
         "EstadoFinanciero.sqlite",
     )
+if "processed_hashes" not in st.session_state:
+    st.session_state["processed_hashes"] = set()
 
 if not st.session_state["authenticated"]:
     render_login()
@@ -349,6 +478,11 @@ with st.sidebar:
         render_connections_dialog()
     st.caption("Configura Gemini y Google Drive desde el pop up.")
     st.divider()
+    menu_option = st.radio(
+        "Menú",
+        options=["Carga", "Transacciones"],
+        index=0,
+    )
     st.markdown(
         """
         <div class="sidebar-card">
@@ -382,7 +516,7 @@ drive_config = DriveConfig(
     folder_name=drive_config.folder_name,
     db_name=drive_db_name.strip() or drive_config.db_name,
 )
-local_db_path = os.path.join(tempfile.gettempdir(), drive_config.db_name)
+local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 
 if drive_enabled and "drive_db_ready" not in st.session_state:
     with st.spinner("Conectando con Google Drive..."):
@@ -405,169 +539,239 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
 elif not drive_enabled:
     st.session_state.pop("drive_db_ready", None)
 
-st.markdown("## Flujo de trabajo inteligente")
-flow_col1, flow_col2, flow_col3 = st.columns(3)
-with flow_col1:
+if menu_option == "Carga":
+    st.markdown("## Flujo de trabajo inteligente")
+    flow_col1, flow_col2, flow_col3 = st.columns(3)
+    with flow_col1:
+        st.markdown(
+            """
+            <div class="step-card">
+                <div class="step-badge">1</div>
+                <div class="panel-title">Carga inteligente</div>
+                <p>Sube PDFs, CSV o XLSX y validamos duplicados en segundos.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with flow_col2:
+        st.markdown(
+            """
+            <div class="step-card">
+                <div class="step-badge">2</div>
+                <div class="panel-title">Procesamiento automático</div>
+                <p>Clasificamos transacciones y generamos salidas listas para análisis.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with flow_col3:
+        st.markdown(
+            """
+            <div class="step-card">
+                <div class="step-badge">3</div>
+                <div class="panel-title">Reporte ejecutivo</div>
+                <p>Descarga Excel, resumen ejecutivo y base consolidada para Drive.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     st.markdown(
         """
-        <div class="step-card">
-            <div class="step-badge">1</div>
-            <div class="panel-title">Carga inteligente</div>
-            <p>Sube PDFs, CSV o XLSX y validamos duplicados en segundos.</p>
+        <div class="highlight">
+            <strong>Arquitectura de diseño:</strong> bloques jerárquicos, tarjetas informativas y una
+            narrativa paso a paso para guiar al usuario desde la carga hasta la descarga.
         </div>
         """,
         unsafe_allow_html=True,
     )
-with flow_col2:
-    st.markdown(
-        """
-        <div class="step-card">
-            <div class="step-badge">2</div>
-            <div class="panel-title">Procesamiento automático</div>
-            <p>Clasificamos transacciones y generamos salidas listas para análisis.</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-with flow_col3:
-    st.markdown(
-        """
-        <div class="step-card">
-            <div class="step-badge">3</div>
-            <div class="panel-title">Reporte ejecutivo</div>
-            <p>Descarga Excel, resumen ejecutivo y base consolidada para Drive.</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
-st.markdown(
-    """
-    <div class="highlight">
-        <strong>Arquitectura de diseño:</strong> bloques jerárquicos, tarjetas informativas y una
-        narrativa paso a paso para guiar al usuario desde la carga hasta la descarga.
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+    st.markdown("## Centro de carga")
+    upload_col, config_col = st.columns([2, 1])
+    with upload_col:
+        st.markdown('<div class="panel">', unsafe_allow_html=True)
+        st.markdown("<div class=\"panel-title\">Sube tus documentos</div>", unsafe_allow_html=True)
+        st.caption("Asegúrate de incluir extractos bancarios y reportes de tarjetas.")
+        uploaded_files = st.file_uploader(
+            "Documentos PDF/CSV/XLSX",
+            type=["pdf", "csv", "xls", "xlsx"],
+            accept_multiple_files=True,
+        )
+        st.markdown("</div>", unsafe_allow_html=True)
 
-st.markdown("## Centro de carga")
-upload_col, config_col = st.columns([2, 1])
-with upload_col:
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    st.markdown("<div class=\"panel-title\">Sube tus documentos</div>", unsafe_allow_html=True)
-    st.caption("Asegúrate de incluir extractos bancarios y reportes de tarjetas.")
-    uploaded_files = st.file_uploader(
-        "Documentos PDF/CSV/XLSX",
-        type=["pdf", "csv", "xls", "xlsx"],
-        accept_multiple_files=True,
-    )
-    st.markdown("</div>", unsafe_allow_html=True)
+    with config_col:
+        st.markdown('<div class="panel">', unsafe_allow_html=True)
+        st.markdown(
+            "<div class=\"panel-title\">Configuración de salida</div>",
+            unsafe_allow_html=True,
+        )
+        output_name = st.text_input(
+            "Nombre del archivo de salida",
+            value="EstadoFinanciero.xlsx",
+        )
+        st.caption("Usa un nombre descriptivo para compartirlo fácilmente.")
+        st.markdown("</div>", unsafe_allow_html=True)
 
-with config_col:
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    st.markdown("<div class=\"panel-title\">Configuración de salida</div>", unsafe_allow_html=True)
-    output_name = st.text_input(
-        "Nombre del archivo de salida",
-        value="EstadoFinanciero.xlsx",
-    )
-    st.caption("Usa un nombre descriptivo para compartirlo fácilmente.")
-    st.markdown("</div>", unsafe_allow_html=True)
+    if uploaded_files:
+        st.markdown("### Archivos listos para procesar")
+        st.caption("Los archivos se leen automáticamente y se cargan a la BD.")
+        st.markdown('<div class="panel">', unsafe_allow_html=True)
+        current_hashes = {hash_uploaded_file(file): file for file in uploaded_files}
+        for file in uploaded_files:
+            st.write(f"✅ {file.name}")
+        st.markdown("</div>", unsafe_allow_html=True)
 
-if uploaded_files:
-    st.markdown("### Archivos listos para procesar")
-    st.caption("Revisa los documentos antes de lanzar el procesamiento.")
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    for file in uploaded_files:
-        st.write(f"✅ {file.name}")
-    st.markdown("</div>", unsafe_allow_html=True)
+        processed_hashes = st.session_state.get("processed_hashes", set())
+        new_hashes = [digest for digest in current_hashes if digest not in processed_hashes]
+        if new_hashes:
+            new_files = [current_hashes[digest] for digest in new_hashes]
+            with st.spinner("Procesando nuevos archivos y cargando en la BD..."):
+                nuevos, documentos = ingest_uploaded_files(
+                    new_files,
+                    local_db_path,
+                    gemini_api_key,
+                    gemini_model,
+                    drive_enabled,
+                    drive_config,
+                    drive_status_placeholder,
+                )
+            st.session_state["processed_hashes"] = processed_hashes.union(new_hashes)
+            st.success(
+                "Archivos procesados. "
+                f"Nuevas transacciones: {nuevos} · Documentos registrados: {documentos}."
+            )
 
-st.markdown("## Generación del estado financiero")
-st.caption("Inicia el procesamiento cuando la lista de archivos esté completa.")
-if st.button("Generar estado financiero", type="primary"):
-    if not uploaded_files:
-        st.warning("Sube al menos un documento para continuar.")
-    else:
-        sanitized_name = output_name.strip() or "EstadoFinanciero.xlsx"
-        if not sanitized_name.lower().endswith(".xlsx"):
-            sanitized_name = f"{sanitized_name}.xlsx"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            seen_names = set()
-            for file in uploaded_files:
-                original = Path(file.name)
-                suffix = original.suffix.lower()
-                if suffix not in ALLOWED_EXTENSIONS:
-                    continue
-                candidate = original.name
-                index = 1
-                while candidate in seen_names:
-                    candidate = f"{original.stem}_{index}{original.suffix}"
-                    index += 1
-                seen_names.add(candidate)
-                dest = tmp_path / candidate
-                dest.write_bytes(file.getbuffer())
+    st.markdown("## Generación del estado financiero")
+    st.caption("Inicia el procesamiento cuando la lista de archivos esté completa.")
+    if st.button("Generar estado financiero", type="primary"):
+        if not uploaded_files:
+            st.warning("Sube al menos un documento para continuar.")
+        else:
+            sanitized_name = output_name.strip() or "EstadoFinanciero.xlsx"
+            if not sanitized_name.lower().endswith(".xlsx"):
+                sanitized_name = f"{sanitized_name}.xlsx"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                seen_names = set()
+                for file in uploaded_files:
+                    original = Path(file.name)
+                    suffix = original.suffix.lower()
+                    if suffix not in ALLOWED_EXTENSIONS:
+                        continue
+                    candidate = original.name
+                    index = 1
+                    while candidate in seen_names:
+                        candidate = f"{original.stem}_{index}{original.suffix}"
+                        index += 1
+                    seen_names.add(candidate)
+                    dest = tmp_path / candidate
+                    dest.write_bytes(file.getbuffer())
 
-            output_path = tmp_path / sanitized_name
-            with st.spinner("Procesando documentos..."):
-                try:
-                    transactions, metas, duplicated_docs, logs = process_folder(
-                        str(tmp_path),
-                        str(output_path),
-                        gemini_api_key=gemini_api_key or None,
-                        gemini_model=gemini_model,
-                    )
-                except Exception as exc:
-                    st.error(f"No se pudo generar el archivo: {exc}")
-                else:
-                    outputs = build_outputs(transactions, metas)
-                    excel_bytes = output_path.read_bytes()
-                    summary_path = output_path.with_name(f"{output_path.stem}_Resumen.txt")
-                    summary_text = summary_path.read_text(encoding="utf-8")
-
-                    if drive_enabled and st.session_state.get("drive_ready"):
-                        create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
-                        service, error, resolved_folder_id = get_drive_service_and_folder(
-                            drive_config
+                output_path = tmp_path / sanitized_name
+                with st.spinner("Procesando documentos..."):
+                    try:
+                        transactions, metas, duplicated_docs, logs = process_folder(
+                            str(tmp_path),
+                            str(output_path),
+                            gemini_api_key=gemini_api_key or None,
+                            gemini_model=gemini_model,
                         )
-                        if error:
-                            st.warning(f"No se pudo conectar a Drive: {error}")
-                        else:
-                            ok, upload_error = upload_file(
-                                service,
-                                resolved_folder_id,
-                                drive_config.db_name,
+                    except Exception as exc:
+                        st.error(f"No se pudo generar el archivo: {exc}")
+                    else:
+                        outputs = build_outputs(transactions, metas)
+                        excel_bytes = output_path.read_bytes()
+                        summary_path = output_path.with_name(f"{output_path.stem}_Resumen.txt")
+                        summary_text = summary_path.read_text(encoding="utf-8")
+
+                        if drive_enabled and st.session_state.get("drive_ready"):
+                            create_sqlite_db(
                                 local_db_path,
+                                outputs,
+                                metas,
+                                duplicated_docs,
+                                logs,
                             )
-                            if ok:
-                                st.success("BD guardada en Google Drive.")
-                            elif upload_error:
-                                st.warning(upload_error)
+                            service, error, resolved_folder_id = get_drive_service_and_folder(
+                                drive_config
+                            )
+                            if error:
+                                st.warning(f"No se pudo conectar a Drive: {error}")
+                            else:
+                                ok, upload_error = upload_file(
+                                    service,
+                                    resolved_folder_id,
+                                    drive_config.db_name,
+                                    local_db_path,
+                                )
+                                if ok:
+                                    st.success("BD guardada en Google Drive.")
+                                elif upload_error:
+                                    st.warning(upload_error)
 
-                    st.success("Estado financiero generado.")
-                    st.download_button(
-                        "Descargar Excel",
-                        data=excel_bytes,
-                        file_name=output_path.name,
-                        mime=(
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        ),
-                    )
-                    st.download_button(
-                        "Descargar resumen",
-                        data=summary_text,
-                        file_name=summary_path.name,
-                        mime="text/plain",
-                    )
-                    if drive_enabled and os.path.exists(local_db_path):
+                        st.success("Estado financiero generado.")
                         st.download_button(
-                            "Descargar BD (SQLite)",
-                            data=Path(local_db_path).read_bytes(),
-                            file_name=drive_config.db_name,
-                            mime="application/x-sqlite3",
+                            "Descargar Excel",
+                            data=excel_bytes,
+                            file_name=output_path.name,
+                            mime=(
+                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                            ),
                         )
-                    st.text_area("Resumen ejecutivo", value=summary_text, height=220)
+                        st.download_button(
+                            "Descargar resumen",
+                            data=summary_text,
+                            file_name=summary_path.name,
+                            mime="text/plain",
+                        )
+                        if drive_enabled and os.path.exists(local_db_path):
+                            st.download_button(
+                                "Descargar BD (SQLite)",
+                                data=Path(local_db_path).read_bytes(),
+                                file_name=drive_config.db_name,
+                                mime="application/x-sqlite3",
+                            )
+                        st.text_area("Resumen ejecutivo", value=summary_text, height=220)
 
-st.caption(
-    "Consejo: incluye PDFs y tablas exportadas del banco para mayor precisión y categorización."
-)
+    st.caption(
+        "Consejo: incluye PDFs y tablas exportadas del banco para mayor precisión y categorización."
+    )
+
+if menu_option == "Transacciones":
+    st.markdown("## Pantalla de transacciones")
+    st.caption("Consulta la base consolidada de movimientos cargados.")
+    transactions_db = load_transactions_db(local_db_path)
+    if transactions_db.empty:
+        st.info("Todavía no hay transacciones cargadas en la BD.")
+    else:
+        with st.container():
+            st.markdown('<div class="panel">', unsafe_allow_html=True)
+            st.markdown(
+                "<div class=\"panel-title\">Filtros rápidos</div>",
+                unsafe_allow_html=True,
+            )
+            search_term = st.text_input("Buscar descripción o cuenta", value="")
+            date_range = st.date_input(
+                "Rango de fechas",
+                value=None,
+            )
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        filtered = transactions_db.copy()
+        if search_term:
+            search_lower = search_term.lower()
+            filtered = filtered[
+                filtered["descripcion"].astype(str).str.lower().str.contains(search_lower)
+                | filtered["cuenta"].astype(str).str.lower().str.contains(search_lower)
+            ]
+        if date_range:
+            if isinstance(date_range, tuple) and len(date_range) == 2:
+                start_date, end_date = date_range
+                if start_date and end_date:
+                    filtered = filtered[
+                        (pd.to_datetime(filtered["fecha"]) >= pd.to_datetime(start_date))
+                        & (pd.to_datetime(filtered["fecha"]) <= pd.to_datetime(end_date))
+                    ]
+        total = filtered["monto_base"].sum() if "monto_base" in filtered.columns else 0
+        st.metric("Total filtrado", f"{total:,.2f}")
+        st.dataframe(filtered, use_container_width=True)
