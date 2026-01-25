@@ -44,6 +44,9 @@ def render_login() -> None:
 def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
     if not api_key:
         return False, "Falta GEMINI_API_KEY."
+    model = model.strip()
+    if not model:
+        return False, "Falta el modelo Gemini (ej. gemini-1.5-flash)."
     payload = {
         "contents": [
             {
@@ -133,6 +136,7 @@ def render_connections_dialog() -> None:
     st.text_input(
         "Modelo Gemini",
         key="gemini_model",
+        help="Ejemplo: gemini-1.5-flash",
     )
     if st.button("Probar conexión con Gemini", key="test_gemini_connection"):
         with st.spinner("Probando conexión..."):
