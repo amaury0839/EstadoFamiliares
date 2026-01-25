@@ -17,9 +17,12 @@ import streamlit as st
 
 from estado_financiero import (
     HISTORY_DIR,
+    ai_extract_transactions_from_text,
     build_outputs,
+    extract_text_from_pdf,
     prepare_history_transactions,
     process_folder,
+    refine_descriptions_with_ai,
 )
 from google_drive_sync import (
     DriveConfig,
@@ -430,6 +433,78 @@ def load_transactions_db(db_path: str) -> pd.DataFrame:
         return pd.read_sql("SELECT * FROM transacciones", conn)
 
 
+def reprocess_transactions_with_ai(
+    db_path: str,
+    gemini_api_key: str,
+    gemini_model: str,
+    use_ai_ocr: bool,
+    ocr_mode: str,
+) -> tuple[int, int, list[dict[str, str]]]:
+    if not os.path.exists(db_path):
+        return 0, 0, [{"archivo": db_path, "error": "No se encontró la BD local."}]
+    transactions = load_transactions_db(db_path)
+    if transactions.empty or "documento" not in transactions.columns:
+        return 0, 0, [{"archivo": db_path, "error": "No hay transacciones para reprocesar."}]
+
+    updated_rows = 0
+    processed_docs = 0
+    logs: list[dict[str, str]] = []
+    unique_docs = [doc for doc in transactions["documento"].dropna().unique() if doc]
+    for doc_path in unique_docs:
+        if not str(doc_path).lower().endswith(".pdf"):
+            continue
+        if not os.path.exists(doc_path):
+            logs.append({"archivo": doc_path, "error": "Documento no encontrado en disco."})
+            continue
+        text = extract_text_from_pdf(
+            doc_path,
+            gemini_api_key=gemini_api_key or None,
+            gemini_model=gemini_model,
+            use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+            ocr_mode=ocr_mode,
+        )
+        if not text:
+            logs.append({"archivo": doc_path, "error": "No se pudo extraer texto del PDF."})
+            continue
+        ai_transactions = ai_extract_transactions_from_text(
+            text,
+            provider="gemini",
+            openai_api_key=None,
+            openai_model="gpt-4o-mini",
+            gemini_api_key=gemini_api_key or None,
+            gemini_model=gemini_model,
+        )
+        if not ai_transactions:
+            logs.append({"archivo": doc_path, "error": "IA no detectó transacciones."})
+            continue
+        doc_mask = transactions["documento"] == doc_path
+        doc_df = transactions.loc[doc_mask].copy()
+        doc_df, refine_logs = refine_descriptions_with_ai(
+            doc_df,
+            ai_transactions,
+            source_path=str(doc_path),
+        )
+        for entry in refine_logs:
+            logs.append(entry)
+        for column in doc_df.columns:
+            if column not in transactions.columns:
+                transactions[column] = ""
+        transactions.loc[doc_mask, doc_df.columns] = doc_df.values
+        if "descripcion_original" in doc_df.columns:
+            updated_rows += int((doc_df["descripcion_original"].astype(str) != "").sum())
+        processed_docs += 1
+
+    if processed_docs:
+        with sqlite3.connect(db_path) as conn:
+            sanitize_for_sqlite(transactions).to_sql(
+                "transacciones",
+                conn,
+                if_exists="replace",
+                index=False,
+            )
+    return updated_rows, processed_docs, logs
+
+
 def hash_uploaded_file(file) -> str:
     return hashlib.sha256(file.getbuffer().tobytes()).hexdigest()
 
@@ -509,6 +584,7 @@ def run_processing_job(
     ocr_mode: str,
     use_ai_validation: bool,
     use_ai_extraction: bool,
+    use_ai_postprocess: bool,
     local_db_path: str,
 ) -> dict[str, Any]:
     output_path = job_dir / output_name
@@ -523,6 +599,7 @@ def run_processing_job(
         ocr_mode=ocr_mode,
         use_ai_validation=use_ai_validation,
         use_ai_extraction=use_ai_extraction,
+        use_ai_postprocess=use_ai_postprocess,
     )
     outputs = build_outputs(transactions, metas)
     if local_db_path:
@@ -547,6 +624,7 @@ def ingest_uploaded_files(
     ocr_mode: str,
     use_ai_validation: bool,
     use_ai_extraction: bool,
+    use_ai_postprocess: bool,
     drive_enabled: bool,
     drive_config: DriveConfig,
     drive_status_placeholder,
@@ -569,6 +647,7 @@ def ingest_uploaded_files(
             ocr_mode=ocr_mode,
             use_ai_validation=use_ai_validation,
             use_ai_extraction=use_ai_extraction,
+            use_ai_postprocess=use_ai_postprocess,
         )
 
         counts = append_sqlite_history(
@@ -887,15 +966,11 @@ sync_drive_db(
     drive_status_placeholder=drive_status_placeholder,
 )
 
-menu_option = st.radio(
-    "Menú principal",
-    options=["Carga", "Transacciones", "Estado mensual", "Configuración"],
-    index=0,
-    horizontal=True,
-    label_visibility="collapsed",
+tab_carga, tab_transacciones, tab_estado, tab_config = st.tabs(
+    ["Carga", "Transacciones", "Estado mensual", "Configuración"]
 )
 
-if menu_option == "Carga":
+with tab_carga:
     st.markdown("## Flujo de trabajo inteligente")
     flow_col1, flow_col2, flow_col3 = st.columns(3)
     with flow_col1:
@@ -945,7 +1020,7 @@ if menu_option == "Carga":
     st.markdown("## Opciones de IA")
     st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
     use_ai = st.toggle("Usar IA para categorizar transacciones", value=True)
-    ai_col1, ai_col2, ai_col3, ai_col4 = st.columns(4)
+    ai_col1, ai_col2, ai_col3, ai_col4, ai_col5 = st.columns(5)
     with ai_col1:
         use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
     with ai_col2:
@@ -961,6 +1036,18 @@ if menu_option == "Carga":
             "Extraer transacciones con IA",
             value=True,
         )
+    with ai_col5:
+        use_ai_postprocess = st.toggle(
+            "Reprocesar descripciones con IA",
+            value=True,
+        )
+
+    ai_ready = bool(gemini_api_key)
+    if (use_ai_ocr or use_ai_validation or use_ai_extraction or use_ai_postprocess) and not ai_ready:
+        st.warning("Configura GEMINI_API_KEY para habilitar los procesos de IA.")
+    use_ai_validation = use_ai_validation and ai_ready
+    use_ai_extraction = use_ai_extraction and ai_ready
+    use_ai_postprocess = use_ai_postprocess and ai_ready
 
     st.markdown("## Centro de carga")
     upload_col, config_col = st.columns([2, 1])
@@ -1057,6 +1144,7 @@ if menu_option == "Carga":
                     "force" if "Forzar" in ocr_mode_label else "auto",
                     use_ai_validation,
                     use_ai_extraction,
+                    use_ai_postprocess,
                     local_db_path,
                 )
                 st.session_state["processing_future"] = future
@@ -1133,9 +1221,45 @@ if menu_option == "Carga":
         "Consejo: incluye PDFs y tablas exportadas del banco para mayor precisión y categorización."
     )
 
-if menu_option == "Transacciones":
+with tab_transacciones:
     st.markdown("## Pantalla de transacciones")
     st.caption("Consulta la base consolidada de movimientos cargados.")
+    with st.expander("Reprocesar transacciones con IA"):
+        st.caption(
+            "Relee los PDFs ya cargados y mejora las descripciones con IA antes de guardar en la BD."
+        )
+        reprocess_col1, reprocess_col2 = st.columns(2)
+        with reprocess_col1:
+            reprocess_use_ai_ocr = st.toggle("Usar OCR con IA", value=True, key="reprocess_ocr")
+        with reprocess_col2:
+            reprocess_ocr_mode_label = st.selectbox(
+                "Modo OCR IA",
+                options=["Auto (solo si falta texto)", "Forzar OCR IA"],
+                index=0,
+                key="reprocess_ocr_mode",
+            )
+        if st.button("Reprocesar transacciones con IA", type="primary"):
+            if not gemini_api_key:
+                st.warning("Configura GEMINI_API_KEY antes de reprocesar.")
+            else:
+                with st.spinner("Reprocesando transacciones con IA..."):
+                    updated_rows, processed_docs, reprocess_logs = reprocess_transactions_with_ai(
+                        local_db_path,
+                        gemini_api_key,
+                        gemini_model,
+                        reprocess_use_ai_ocr,
+                        "force" if "Forzar" in reprocess_ocr_mode_label else "auto",
+                    )
+                if processed_docs == 0:
+                    st.info("No se reprocesaron documentos. Revisa que existan PDFs locales.")
+                else:
+                    st.success(
+                        f"Reprocesamiento completado. Docs: {processed_docs} · "
+                        f"Filas ajustadas: {updated_rows}."
+                    )
+                if reprocess_logs:
+                    st.caption("Eventos recientes:")
+                    st.dataframe(pd.DataFrame(reprocess_logs[:10]), use_container_width=True)
     transactions_db = load_transactions_db(local_db_path)
     if transactions_db.empty:
         st.info("Todavía no hay transacciones cargadas en la BD.")
@@ -1172,7 +1296,7 @@ if menu_option == "Transacciones":
         st.metric("Total filtrado", f"{total:,.2f}")
         st.dataframe(filtered, use_container_width=True)
 
-if menu_option == "Estado mensual":
+with tab_estado:
     st.markdown("## Estado financiero mensual")
     st.caption("Explora el resumen del flujo financiero por mes.")
     transactions_db = load_transactions_db(local_db_path)
@@ -1219,10 +1343,12 @@ if menu_option == "Estado mensual":
                 st.markdown("### Categorías del mes")
                 st.bar_chart(by_category.set_index("categoria"))
 
-if menu_option == "Configuración":
+with tab_config:
     st.markdown("## Configuración")
     st.caption("Gestiona usuarios, secrets y sincronización bajo demanda.")
-    tab_users, tab_secrets, tab_sync = st.tabs(["Usuarios", "Secrets", "Sincronización"])
+    tab_users, tab_secrets, tab_sync, tab_ai = st.tabs(
+        ["Usuarios", "Secrets", "Sincronización", "Diagnóstico IA"]
+    )
 
     with tab_users:
         st.subheader("Usuarios")
@@ -1383,3 +1509,25 @@ if menu_option == "Configuración":
                 )
         else:
             st.info("Activa Google Drive en secrets para sincronizar la base de datos.")
+
+    with tab_ai:
+        st.subheader("Diagnóstico de IA y lectura de PDFs")
+        st.caption("Revisa el estado de credenciales y la última lectura de documentos.")
+        status_col1, status_col2 = st.columns(2)
+        with status_col1:
+            st.markdown("**Gemini**")
+            st.write("API Key:", "Configurada" if gemini_api_key else "Faltante")
+            st.write("Modelo:", gemini_model)
+        with status_col2:
+            st.markdown("**Base local**")
+            st.write("Ruta BD:", local_db_path)
+            st.write(
+                "Transacciones:",
+                int(load_transactions_db(local_db_path).shape[0]) if os.path.exists(local_db_path) else 0,
+            )
+        st.divider()
+        st.markdown("**Recomendaciones**")
+        st.write(
+            "- Activa OCR IA cuando los PDFs sean escaneos o imágenes."
+            "\n- Usa el reprocesamiento IA para homogeneizar descripciones."
+        )
