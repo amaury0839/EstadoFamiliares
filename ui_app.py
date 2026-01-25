@@ -27,6 +27,28 @@ DEFAULT_USERNAME = "aangeles"
 DEFAULT_PASSWORD = "123angeles"
 
 
+def get_secret_value(name: str, default: str = "") -> str:
+    try:
+        value = st.secrets.get(name)
+    except Exception:
+        value = None
+    if value is None or value == "":
+        return os.getenv(name, default)
+    return str(value)
+
+
+def get_gemini_api_key() -> str:
+    return get_secret_value("GEMINI_API_KEY", "")
+
+
+def get_gemini_model() -> str:
+    return get_secret_value("GEMINI_MODEL", "gemini-1.5-flash")
+
+
+def is_drive_enabled() -> bool:
+    return get_secret_value("GOOGLE_DRIVE_SYNC", "0") == "1"
+
+
 def render_login() -> None:
     st.sidebar.header("Acceso")
     st.sidebar.caption("Usa las credenciales por defecto para ingresar.")
@@ -130,9 +152,9 @@ def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
 
 def build_drive_config() -> DriveConfig:
     return DriveConfig(
-        folder_id=os.getenv("GOOGLE_DRIVE_FOLDER_ID") or None,
-        folder_name=os.getenv("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
-        db_name=os.getenv("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
+        folder_id=get_secret_value("GOOGLE_DRIVE_FOLDER_ID") or None,
+        folder_name=get_secret_value("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
+        db_name=get_secret_value("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
     )
 
 
@@ -430,21 +452,14 @@ def apply_theme() -> None:
 @st.dialog("Conexiones externas")
 def render_connections_dialog() -> None:
     st.subheader("OCR con Gemini")
-    st.text_input(
-        "GEMINI_API_KEY",
-        type="password",
-        key="gemini_api_key",
-    )
-    st.text_input(
-        "Modelo Gemini",
-        key="gemini_model",
-        help="Ejemplos: gemini-1.5-flash, gemini-2.0-flash",
-    )
+    st.caption("Las credenciales se leen desde los secrets del entorno.")
+    st.code("GEMINI_API_KEY", language="text")
+    st.code(f"Modelo: {get_gemini_model()}", language="text")
     if st.button("Probar conexión con Gemini", key="test_gemini_connection"):
         with st.spinner("Probando conexión..."):
             ok, message = test_gemini_connection(
-                st.session_state.get("gemini_api_key", ""),
-                st.session_state.get("gemini_model", "gemini-1.5-flash"),
+                get_gemini_api_key(),
+                get_gemini_model(),
             )
         if ok:
             st.success(f"Conexión exitosa. {message}")
@@ -452,19 +467,19 @@ def render_connections_dialog() -> None:
             st.error(message)
     st.divider()
     st.subheader("Google Drive")
-    st.toggle(
-        "Sincronizar base de datos",
-        key="drive_enabled",
-    )
-    st.text_input(
-        "GOOGLE_DRIVE_FOLDER_ID",
-        help="Opcional si ya existe la carpeta en Drive.",
-        key="drive_folder_id",
-    )
-    st.text_input(
-        "Nombre de la BD",
-        key="drive_db_name",
-    )
+    st.caption("La configuración se lee desde los secrets del entorno.")
+    st.code("GOOGLE_DRIVE_FOLDER_ID", language="text")
+    st.code("GOOGLE_DRIVE_DB_NAME", language="text")
+    st.code("GOOGLE_DRIVE_SYNC", language="text")
+    if st.button("Probar conexión con Google Drive", key="test_drive_connection"):
+        with st.spinner("Probando conexión..."):
+            service, error, _folder_id = get_drive_service_and_folder(build_drive_config())
+        if error:
+            st.error(error)
+        elif service:
+            st.success("Conexión exitosa con Google Drive.")
+        else:
+            st.error("No se pudo inicializar la conexión con Google Drive.")
 
 
 st.set_page_config(
@@ -477,19 +492,6 @@ apply_theme()
 
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
-if "gemini_api_key" not in st.session_state:
-    st.session_state["gemini_api_key"] = os.getenv("GEMINI_API_KEY", "")
-if "gemini_model" not in st.session_state:
-    st.session_state["gemini_model"] = "gemini-1.5-flash"
-if "drive_enabled" not in st.session_state:
-    st.session_state["drive_enabled"] = os.getenv("GOOGLE_DRIVE_SYNC", "0") == "1"
-if "drive_folder_id" not in st.session_state:
-    st.session_state["drive_folder_id"] = os.getenv("GOOGLE_DRIVE_FOLDER_ID", "")
-if "drive_db_name" not in st.session_state:
-    st.session_state["drive_db_name"] = os.getenv(
-        "GOOGLE_DRIVE_DB_NAME",
-        "EstadoFinanciero.sqlite",
-    )
 if "processed_hashes" not in st.session_state:
     st.session_state["processed_hashes"] = set()
 
@@ -540,12 +542,10 @@ with st.sidebar:
         </div>
         """.format(
             gemini_status=(
-                "Configurado" if st.session_state.get("gemini_api_key") else "Sin configurar"
+                "Configurado" if get_gemini_api_key() else "Sin configurar"
             ),
             drive_status=(
-                "Sincronizando"
-                if st.session_state.get("drive_enabled")
-                else "Sin sincronización"
+                "Sincronizando" if is_drive_enabled() else "Sin sincronización"
             ),
         ),
         unsafe_allow_html=True,
@@ -553,16 +553,15 @@ with st.sidebar:
     drive_config = build_drive_config()
     drive_status_placeholder = st.empty()
 
-gemini_api_key = st.session_state.get("gemini_api_key", "")
-gemini_model = st.session_state.get("gemini_model", "gemini-1.5-flash")
-drive_enabled = bool(st.session_state.get("drive_enabled"))
-drive_folder_id = st.session_state.get("drive_folder_id", "")
-drive_db_name = st.session_state.get("drive_db_name", drive_config.db_name)
+gemini_api_key = get_gemini_api_key()
+gemini_model = get_gemini_model()
+drive_enabled = is_drive_enabled()
+resolved_drive_folder_id = st.session_state.get("resolved_drive_folder_id", "")
 
 drive_config = DriveConfig(
-    folder_id=drive_folder_id or None,
+    folder_id=resolved_drive_folder_id or drive_config.folder_id,
     folder_name=drive_config.folder_name,
-    db_name=drive_db_name.strip() or drive_config.db_name,
+    db_name=drive_config.db_name,
 )
 local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 
@@ -572,9 +571,19 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
         if error:
             drive_status_placeholder.warning(error)
         else:
-            st.session_state["drive_folder_id"] = resolved_folder_id
+            if resolved_folder_id:
+                st.session_state["resolved_drive_folder_id"] = resolved_folder_id
+                drive_config = DriveConfig(
+                    folder_id=resolved_folder_id,
+                    folder_name=drive_config.folder_name,
+                    db_name=drive_config.db_name,
+                )
             st.session_state["drive_ready"] = True
-            file_id = find_file_in_folder(service, resolved_folder_id, drive_config.db_name)
+            file_id = find_file_in_folder(
+                service,
+                drive_config.folder_id or "",
+                drive_config.db_name,
+            )
             if file_id:
                 ok, download_error = download_file(service, file_id, local_db_path)
                 if ok:
@@ -586,6 +595,7 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
             st.session_state["drive_db_ready"] = True
 elif not drive_enabled:
     st.session_state.pop("drive_db_ready", None)
+    st.session_state.pop("resolved_drive_folder_id", None)
 
 if menu_option == "Carga":
     st.markdown("## Flujo de trabajo inteligente")
