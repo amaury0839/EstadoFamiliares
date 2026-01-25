@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from pathlib import Path
 
 import pandas as pd
@@ -45,7 +46,7 @@ def render_login() -> None:
 def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
     if not api_key:
         return False, "Falta GEMINI_API_KEY."
-    model = model.strip()
+    model = "-".join(model.strip().split())
     if not model:
         return False, "Falta el modelo Gemini (ej. gemini-1.5-flash)."
     payload = {
@@ -91,15 +92,10 @@ def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
     endpoints = [v1beta_endpoint]
     if model.startswith("gemini-2"):
         endpoints = [v1_endpoint, v1beta_endpoint]
-    endpoints = ["https://generativelanguage.googleapis.com/v1beta/models"]
-    endpoints = [
-        "https://generativelanguage.googleapis.com/v1beta/models",
-        "https://generativelanguage.googleapis.com/v1/models",
-    ]
     last_error = ""
     for base_url in endpoints:
         request = urllib.request.Request(
-            f"{base_url}/{model}:generateContent?key={api_key}",
+            f"{base_url}/{quote(model, safe='')}:generateContent?key={api_key}",
             data=data,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -637,19 +633,6 @@ if menu_option == "Carga":
         """,
         unsafe_allow_html=True,
     )
-
-    st.markdown("## Centro de carga")
-    upload_col, config_col = st.columns([2, 1])
-    with upload_col:
-        st.markdown('<div class="panel">', unsafe_allow_html=True)
-        st.markdown("<div class=\"panel-title\">Sube tus documentos</div>", unsafe_allow_html=True)
-        st.caption("Asegúrate de incluir extractos bancarios y reportes de tarjetas.")
-        uploaded_files = st.file_uploader(
-            "Documentos PDF/CSV/XLSX",
-            type=["pdf", "csv", "xls", "xlsx"],
-            accept_multiple_files=True,
-        )
-        st.markdown("</div>", unsafe_allow_html=True)
 
 st.markdown("## Opciones de IA")
 st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
