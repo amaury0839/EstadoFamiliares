@@ -721,9 +721,10 @@ if menu_option == "Transacciones":
                 st.dataframe(historico_df, use_container_width=True)
     else:
         transactions_db["fecha"] = pd.to_datetime(transactions_db["fecha"], errors="coerce")
+        transactions_db["mes"] = transactions_db["fecha"].dt.strftime("%Y-%m")
         min_date = transactions_db["fecha"].min()
         max_date = transactions_db["fecha"].max()
-        col_a, col_b = st.columns([2, 1])
+        col_a, col_b, col_c = st.columns([2, 1, 1])
         with col_a:
             rango = st.date_input(
                 "Rango de fechas",
@@ -734,18 +735,49 @@ if menu_option == "Transacciones":
             )
         with col_b:
             texto = st.text_input("Buscar descripción", value="")
+        with col_c:
+            monedas = (
+                sorted(transactions_db["moneda"].dropna().unique())
+                if "moneda" in transactions_db.columns
+                else []
+            )
+            monedas_seleccionadas = st.multiselect(
+                "Monedas",
+                options=monedas,
+                default=monedas,
+            )
+        meses_disponibles = sorted(transactions_db["mes"].dropna().unique())
+        meses_seleccionados = st.multiselect(
+            "Meses disponibles",
+            options=meses_disponibles,
+            default=meses_disponibles,
+        )
         filtered = transactions_db
         if isinstance(rango, tuple) and len(rango) == 2 and all(rango):
             filtered = filtered[
                 (filtered["fecha"] >= pd.to_datetime(rango[0]))
                 & (filtered["fecha"] <= pd.to_datetime(rango[1]))
             ]
+        if meses_seleccionados:
+            filtered = filtered[filtered["mes"].isin(meses_seleccionados)]
+        if monedas_seleccionadas:
+            filtered = filtered[filtered["moneda"].isin(monedas_seleccionadas)]
         if texto:
             filtered = filtered[
                 filtered["descripcion"].str.contains(texto, case=False, na=False)
             ]
-        st.caption(
-            f"Transacciones encontradas: {filtered.shape[0]} | "
-            f"Neto: {filtered['monto'].sum():,.2f}"
-        )
+        if "moneda" in filtered.columns:
+            neto_por_moneda = filtered.groupby("moneda")["monto"].sum().sort_index()
+            neto_texto = " | ".join(
+                f"{moneda}: {monto:,.2f}" for moneda, monto in neto_por_moneda.items()
+            )
+            st.caption(
+                f"Transacciones encontradas: {filtered.shape[0]} | "
+                f"Neto por moneda: {neto_texto}"
+            )
+        else:
+            st.caption(
+                f"Transacciones encontradas: {filtered.shape[0]} | "
+                f"Neto: {filtered['monto'].sum():,.2f}"
+            )
         st.dataframe(filtered, use_container_width=True)
