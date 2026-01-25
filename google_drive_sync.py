@@ -352,8 +352,22 @@ def delete_file_in_folder(
     try:
         service.files().delete(fileId=file_id, supportsAllDrives=True).execute()
     except HttpError as exc:
+        if _is_drive_not_found(exc):
+            return True, "No hay archivo para eliminar en Drive."
         return False, f"No se pudo eliminar la BD en Google Drive: {exc}"
     return True, "BD eliminada en Google Drive."
+
+
+def _is_drive_not_found(exc: HttpError) -> bool:
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    if status == 404:
+        return True
+    try:
+        payload = json.loads(exc.content.decode("utf-8"))
+    except (AttributeError, ValueError, TypeError):
+        return False
+    errors = payload.get("error", {}).get("errors", [])
+    return any(error.get("reason") == "notFound" for error in errors)
 
 
 def validate_drive_connection(service: object, config: DriveConfig) -> Tuple[bool, str]:
