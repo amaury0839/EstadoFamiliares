@@ -77,6 +77,13 @@ def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[st
         return None, error
     if resolved_folder_id:
         return resolved_folder_id, None
+    if config.folder_id:
+        return config.folder_id, None
+    if config.shared_drive_id:
+        inferred_drive_id = _infer_shared_drive_id(service, config.shared_drive_id)
+        if inferred_drive_id:
+            return config.shared_drive_id, None
+    shared_drive_id = _normalize_shared_drive_id(service, config.shared_drive_id, None)
     query = (
         "mimeType='application/vnd.google-apps.folder' "
         f"and name='{config.folder_name}' and trashed=false"
@@ -102,6 +109,8 @@ def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[st
     metadata = {"name": config.folder_name, "mimeType": "application/vnd.google-apps.folder"}
     if shared_drive_id:
         metadata["parents"] = [shared_drive_id]
+    if config.shared_drive_id:
+        metadata["parents"] = [config.shared_drive_id]
     create_kwargs = {
         "body": metadata,
         "fields": "id",
@@ -182,6 +191,14 @@ def find_file_in_folder(
     service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
 ) -> Optional[str]:
     _, resolved_drive_id, _ = _resolve_drive_context(service, folder_id, shared_drive_id)
+def find_file_in_folder(
+    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
+) -> Optional[str]:
+    resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
+def find_file_in_folder(
+    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
+) -> Optional[str]:
+    resolved_drive_id = shared_drive_id or _infer_shared_drive_id(service, folder_id)
     query = f"'{folder_id}' in parents and name='{filename}' and trashed=false"
     list_kwargs = {
         "q": query,
@@ -234,6 +251,8 @@ def upload_file(
     _, resolved_drive_id, error = _resolve_drive_context(service, folder_id, shared_drive_id)
     if error:
         return False, error
+    resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
+    resolved_drive_id = shared_drive_id or _infer_shared_drive_id(service, folder_id)
     try:
         file_id = find_file_in_folder(service, folder_id, filename, resolved_drive_id)
     except HttpError as exc:
