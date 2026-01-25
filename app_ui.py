@@ -2,6 +2,8 @@ import hashlib
 import os
 import sqlite3
 import tempfile
+import time
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 import pandas as pd
@@ -21,6 +23,7 @@ from google_drive_sync import (
     DriveConfig,
     download_file,
     find_file_in_folder,
+    get_drive_file_info,
     get_drive_service,
     resolve_folder_id,
     upload_file,
@@ -127,6 +130,85 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[Optional[object],
 def get_local_db_path(drive_enabled: bool, drive_db_name: str) -> str:
     os.makedirs(HISTORY_DIR, exist_ok=True)
     return os.path.join(HISTORY_DIR, drive_db_name)
+
+
+def parse_drive_timestamp(value: str) -> float:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def sync_drive_db(
+    drive_enabled: bool,
+    drive_config: DriveConfig,
+    local_db_path: str,
+    drive_status_placeholder,
+    interval_seconds: int = 60,
+) -> None:
+    if not drive_enabled or not st.session_state.get("drive_ready"):
+        return
+    now = time.time()
+    last_sync = st.session_state.get("drive_last_sync", 0.0)
+    if now - last_sync < interval_seconds:
+        return
+    st.session_state["drive_last_sync"] = now
+
+    service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+    if error:
+        drive_status_placeholder.warning(f"No se pudo conectar a Drive: {error}")
+        return
+
+    file_info, info_error = get_drive_file_info(
+        service,
+        resolved_folder_id,
+        drive_config.db_name,
+        shared_drive_id=drive_config.shared_drive_id,
+    )
+    if info_error:
+        drive_status_placeholder.warning(info_error)
+        return
+    if not file_info:
+        return
+
+    remote_modified = parse_drive_timestamp(str(file_info.get("modifiedTime", "")))
+    local_mtime = os.path.getmtime(local_db_path) if os.path.exists(local_db_path) else 0.0
+    last_remote = st.session_state.get("drive_last_remote_modified", 0.0)
+
+    if remote_modified and remote_modified > local_mtime + 1:
+        ok, download_error = download_file(
+            service,
+            file_info["id"],
+            local_db_path,
+        )
+        if ok:
+            st.session_state["drive_last_remote_modified"] = remote_modified
+            drive_status_placeholder.success("BD sincronizada desde Google Drive.")
+        elif download_error:
+            drive_status_placeholder.warning(download_error)
+        return
+
+    if local_mtime and local_mtime > (remote_modified or 0) + 1:
+        last_upload = st.session_state.get("drive_last_uploaded_mtime", 0.0)
+        if local_mtime > last_upload + 1:
+            ok, upload_error = upload_file(
+                service,
+                resolved_folder_id,
+                drive_config.db_name,
+                local_db_path,
+                shared_drive_id=drive_config.shared_drive_id,
+            )
+            if ok:
+                st.session_state["drive_last_uploaded_mtime"] = local_mtime
+                drive_status_placeholder.success("BD sincronizada hacia Google Drive.")
+            elif upload_error:
+                drive_status_placeholder.warning(upload_error)
+
+    if remote_modified and remote_modified > last_remote:
+        st.session_state["drive_last_remote_modified"] = remote_modified
 
 
 def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
@@ -401,6 +483,13 @@ elif not drive_enabled:
     guardar_historico = st.toggle("Guardar en histórico", value=True)
     mostrar_historico = st.toggle("Mostrar histórico", value=True)
     mostrar_progreso_pdf = st.toggle("Mostrar lectura de PDF", value=True)
+
+sync_drive_db(
+    drive_enabled=drive_enabled,
+    drive_config=drive_config,
+    local_db_path=local_db_path,
+    drive_status_placeholder=drive_status_placeholder,
+)
 
 if menu_option == "Carga":
     uploaded_files = st.file_uploader(

@@ -3,7 +3,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Dict, Any
 
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
@@ -283,3 +283,36 @@ def upload_file(
             if any(error.get("reason") == "storageQuotaExceeded" for error in errors):
                 return False, _format_quota_error(exc)
         return False, f"Error al subir a Google Drive: {exc}"
+
+
+def get_drive_file_info(
+    service: object,
+    folder_id: str,
+    filename: str,
+    shared_drive_id: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    _, resolved_drive_id, error = _resolve_drive_context(service, folder_id, shared_drive_id)
+    if error:
+        return None, error
+    resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
+    try:
+        file_id = find_file_in_folder(service, folder_id, filename, resolved_drive_id)
+    except HttpError as exc:
+        return None, f"Error al buscar el archivo en Google Drive: {exc}"
+    if not file_id:
+        return None, None
+    try:
+        metadata = (
+            service.files()
+            .get(
+                fileId=file_id,
+                fields="id,name,modifiedTime,size,md5Checksum",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+    except HttpError as exc:
+        return None, f"Error al obtener metadata de Google Drive: {exc}"
+    if not isinstance(metadata, dict):
+        return None, "Respuesta inesperada al obtener metadata de Google Drive."
+    return metadata, None
