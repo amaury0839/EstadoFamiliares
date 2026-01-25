@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -26,6 +27,12 @@ def load_service_account_info() -> Tuple[Optional[dict], Optional[str]]:
         try:
             return json.loads(json_blob), None
         except json.JSONDecodeError as exc:
+            sanitized = _sanitize_service_account_json(json_blob)
+            if sanitized != json_blob:
+                try:
+                    return json.loads(sanitized), None
+                except json.JSONDecodeError:
+                    pass
             return None, f"JSON inválido en GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON: {exc}"
     if file_path:
         if not os.path.exists(file_path):
@@ -36,6 +43,17 @@ def load_service_account_info() -> Tuple[Optional[dict], Optional[str]]:
         except (OSError, json.JSONDecodeError) as exc:
             return None, f"No se pudo leer la credencial de servicio: {exc}"
     return None, "Faltan credenciales de Google Drive."
+
+
+def _sanitize_service_account_json(raw: str) -> str:
+    match = re.search(r'("private_key"\s*:\s*")(.+?)(")', raw, flags=re.DOTALL)
+    if not match:
+        return raw
+    key_body = match.group(2)
+    if "\n" not in key_body and "\r" not in key_body:
+        return raw
+    normalized_key = key_body.replace("\r\n", "\n").replace("\n", "\\n")
+    return f"{raw[:match.start(2)]}{normalized_key}{raw[match.end(2):]}"
 
 
 def get_drive_service() -> Tuple[Optional[object], Optional[str]]:
