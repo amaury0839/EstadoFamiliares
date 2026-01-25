@@ -450,6 +450,8 @@ def reprocess_transactions_with_ai(
     gemini_model: str,
     use_ai_ocr: bool,
     ocr_mode: str,
+    drive_enabled: bool,
+    drive_config: DriveConfig,
 ) -> tuple[int, int, list[dict[str, str]]]:
     if not os.path.exists(db_path):
         return 0, 0, [{"archivo": db_path, "error": "No se encontró la BD local."}]
@@ -464,11 +466,21 @@ def reprocess_transactions_with_ai(
     for doc_path in unique_docs:
         if not str(doc_path).lower().endswith(".pdf"):
             continue
-        if not os.path.exists(doc_path):
-            logs.append({"archivo": doc_path, "error": "Documento no encontrado en disco."})
-            continue
+        resolved_path = str(doc_path)
+        if not os.path.exists(resolved_path):
+            if drive_enabled:
+                resolved_path, drive_error = download_document_from_drive(
+                    resolved_path,
+                    drive_config,
+                )
+                if drive_error:
+                    logs.append({"archivo": doc_path, "error": drive_error})
+                    continue
+            else:
+                logs.append({"archivo": doc_path, "error": "Documento no encontrado en disco."})
+                continue
         text = extract_text_from_pdf(
-            doc_path,
+            resolved_path,
             gemini_api_key=gemini_api_key or None,
             gemini_model=gemini_model,
             use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
@@ -574,6 +586,33 @@ def persist_uploaded_files(
 
 def hash_uploaded_file(file) -> str:
     return hashlib.sha256(file.getbuffer().tobytes()).hexdigest()
+
+
+def download_document_from_drive(
+    document_path: str,
+    drive_config: DriveConfig,
+) -> tuple[str, str | None]:
+    if not drive_config.folder_id:
+        return document_path, "Drive no está configurado para recuperar el PDF."
+    service, error = get_drive_service(drive_config.delegate_subject)
+    if error:
+        return document_path, f"No se pudo conectar a Drive: {error}"
+    filename = Path(document_path).name
+    file_id = find_file_in_folder(
+        service,
+        drive_config.folder_id,
+        filename,
+        shared_drive_id=drive_config.shared_drive_id,
+    )
+    if not file_id:
+        return document_path, "PDF no encontrado en el shared drive."
+    cache_dir = Path(ensure_upload_dir()) / "drive_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_path = cache_dir / filename
+    ok, download_error = download_file(service, file_id, str(cached_path))
+    if not ok:
+        return document_path, download_error or "No se pudo descargar el PDF desde Drive."
+    return str(cached_path), None
 
 
 def cleanup_processed_uploads(job_dir: Path) -> None:
@@ -1237,7 +1276,8 @@ with tab_transacciones:
     st.caption("Consulta la base consolidada de movimientos cargados.")
     with st.expander("Reprocesar transacciones con IA"):
         st.caption(
-            "Relee los PDFs ya cargados y mejora las descripciones con IA antes de guardar en la BD."
+            "Relee los PDFs ya cargados y mejora las descripciones con IA antes de guardar en la BD. "
+            "Si Drive está activo, intentará recuperar PDFs desde el shared drive."
         )
         reprocess_col1, reprocess_col2 = st.columns(2)
         with reprocess_col1:
@@ -1260,6 +1300,8 @@ with tab_transacciones:
                         gemini_model,
                         reprocess_use_ai_ocr,
                         "force" if "Forzar" in reprocess_ocr_mode_label else "auto",
+                        drive_enabled,
+                        drive_config,
                     )
                 if processed_docs == 0:
                     st.info("No se reprocesaron documentos. Revisa que existan PDFs locales.")
