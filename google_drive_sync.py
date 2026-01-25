@@ -237,14 +237,16 @@ def download_file(service: object, file_id: str, target_path: str) -> Tuple[bool
     return True, None
 
 
-def _format_quota_error(exc: HttpError) -> str:
+def _format_quota_error(exc: Optional[Exception] = None) -> str:
     message = (
         "Error al subir a Google Drive: la cuenta de servicio no tiene cuota en Mi unidad. "
         "Usa una unidad compartida (shared drive) o delegación OAuth. "
         "Configura GOOGLE_DRIVE_SHARED_DRIVE_ID si trabajas con una unidad compartida "
         "o GOOGLE_DRIVE_DELEGATE_SUBJECT si usarás delegación."
     )
-    return f"{message} Detalle: {exc}"
+    if exc:
+        return f"{message} Detalle: {exc}"
+    return message
 
 
 def upload_file(
@@ -254,7 +256,12 @@ def upload_file(
     local_path: str,
     mime_type: str = "application/x-sqlite3",
     shared_drive_id: Optional[str] = None,
+    delegate_subject: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
+    if not delegate_subject and not shared_drive_id:
+        inferred_drive = _infer_shared_drive_id(service, folder_id)
+        if not inferred_drive:
+            return False, _format_quota_error()
     _, resolved_drive_id, error = _resolve_drive_context(service, folder_id, shared_drive_id)
     if error:
         return False, error
