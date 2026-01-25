@@ -86,6 +86,10 @@ def test_gemini_connection(api_key: str, model: str) -> tuple[bool, str]:
         return [name for name in names if name]
 
     endpoints = ["https://generativelanguage.googleapis.com/v1beta/models"]
+    endpoints = [
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        "https://generativelanguage.googleapis.com/v1/models",
+    ]
     last_error = ""
     for base_url in endpoints:
         request = urllib.request.Request(
@@ -164,6 +168,137 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[object | None, st
         return None, error, ""
     return service, None, folder_id or ""
 
+
+def apply_theme() -> None:
+    st.markdown(
+        """
+        <style>
+            :root {
+                --brand-900: #0f172a;
+                --brand-700: #1e293b;
+                --brand-600: #2563eb;
+                --brand-500: #3b82f6;
+                --brand-100: #e0ecff;
+                --accent-500: #06b6d4;
+                --success-500: #10b981;
+                --warning-500: #f59e0b;
+                --danger-500: #ef4444;
+                --surface: #ffffff;
+                --surface-2: #f8fafc;
+                --surface-3: #eef2ff;
+            }
+
+            html, body, [class*="css"] {
+                font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+            }
+
+            .stApp {
+                background: linear-gradient(180deg, #f8fafc 0%, #ffffff 60%);
+            }
+
+            .hero {
+                padding: 2.5rem 2.5rem 2rem;
+                border-radius: 24px;
+                background: radial-gradient(circle at top left, #dbeafe, transparent 55%),
+                            linear-gradient(120deg, #0f172a, #1d4ed8);
+                color: #ffffff;
+                box-shadow: 0 20px 45px rgba(15, 23, 42, 0.25);
+                margin-bottom: 2rem;
+            }
+
+            .hero h1 {
+                font-size: 2.4rem;
+                font-weight: 700;
+                margin-bottom: 0.6rem;
+            }
+
+            .hero p {
+                font-size: 1.05rem;
+                margin-bottom: 1.2rem;
+                opacity: 0.9;
+            }
+
+            .pill {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.4rem;
+                padding: 0.3rem 0.9rem;
+                border-radius: 999px;
+                font-size: 0.85rem;
+                background: rgba(255, 255, 255, 0.2);
+                color: #e2e8f0;
+            }
+
+            .panel {
+                background: var(--surface);
+                border-radius: 18px;
+                padding: 1.5rem;
+                border: 1px solid #e2e8f0;
+                box-shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+            }
+
+            .panel-title {
+                font-size: 1.1rem;
+                font-weight: 600;
+                color: var(--brand-900);
+                margin-bottom: 0.4rem;
+            }
+
+            .step-card {
+                background: var(--surface-2);
+                border-radius: 16px;
+                padding: 1.1rem;
+                border: 1px solid #e2e8f0;
+                min-height: 140px;
+            }
+
+            .step-badge {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 32px;
+                height: 32px;
+                border-radius: 10px;
+                background: var(--brand-500);
+                color: #fff;
+                font-weight: 600;
+                margin-bottom: 0.6rem;
+            }
+
+            .highlight {
+                background: var(--surface-3);
+                border-radius: 16px;
+                padding: 1rem 1.4rem;
+                border: 1px solid #dbeafe;
+                color: var(--brand-700);
+            }
+
+            .sidebar-card {
+                background: #0f172a;
+                border-radius: 16px;
+                padding: 1rem;
+                color: #e2e8f0;
+            }
+
+            .sidebar-card strong {
+                color: #fff;
+            }
+
+            .status-pill {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.4rem;
+                font-size: 0.85rem;
+                padding: 0.3rem 0.7rem;
+                border-radius: 999px;
+                background: rgba(255, 255, 255, 0.12);
+                margin-top: 0.4rem;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
 @st.dialog("Conexiones externas")
 def render_connections_dialog() -> None:
     st.subheader("OCR con Gemini")
@@ -207,8 +342,10 @@ def render_connections_dialog() -> None:
 st.set_page_config(
     page_title="App de control financiero - Finanzas Angeles Delgado",
     page_icon="📊",
-    layout="centered",
+    layout="wide",
 )
+
+apply_theme()
 
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
@@ -228,16 +365,26 @@ if "drive_db_name" not in st.session_state:
 
 if not st.session_state["authenticated"]:
     render_login()
-    st.title("App de control financiero de Finanzas Angeles Delgado")
+    st.markdown(
+        """
+        <div class="hero">
+            <span class="pill">Panel financiero familiar</span>
+            <h1>Finanzas claras, decisiones rápidas.</h1>
+            <p>Inicia sesión para cargar documentos, consolidar resultados y descargar reportes listos para compartir.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     st.info("Inicia sesión para cargar tus documentos y generar el estado financiero.")
     st.stop()
 
-st.title("App de control financiero de Finanzas Angeles Delgado")
 st.markdown(
     """
-    <div style="padding: 1rem; border-radius: 12px; background: #f5f7ff; border: 1px solid #e3e8ff;">
-        <strong>Sube tus documentos y obtén un Excel consolidado en minutos.</strong><br/>
-        Organiza tus ingresos, gastos y flujo de caja en un solo lugar.
+    <div class="hero">
+        <span class="pill">Plataforma financiera</span>
+        <h1>Control financiero familiar con diseño moderno.</h1>
+        <p>Centraliza documentos, detecta duplicados y construye reportes ejecutivos con IA y flujos automáticos.</p>
+        <span class="pill">Reportes • OCR • Drive</span>
     </div>
     """,
     unsafe_allow_html=True,
@@ -249,18 +396,24 @@ with st.sidebar:
         render_connections_dialog()
     st.caption("Configura Gemini y Google Drive desde el pop up.")
     st.divider()
-    st.subheader("Estado actual")
-    st.write(
-        "Gemini API: "
-        + ("Configurado" if st.session_state.get("gemini_api_key") else "Sin configurar")
-    )
-    st.write(
-        "Drive: "
-        + (
-            "Sincronizando"
-            if st.session_state.get("drive_enabled")
-            else "Sin sincronización"
-        )
+    st.markdown(
+        """
+        <div class="sidebar-card">
+            <strong>Estado actual</strong>
+            <div class="status-pill">🧠 Gemini: {gemini_status}</div>
+            <div class="status-pill">☁️ Drive: {drive_status}</div>
+        </div>
+        """.format(
+            gemini_status=(
+                "Configurado" if st.session_state.get("gemini_api_key") else "Sin configurar"
+            ),
+            drive_status=(
+                "Sincronizando"
+                if st.session_state.get("drive_enabled")
+                else "Sin sincronización"
+            ),
+        ),
+        unsafe_allow_html=True,
     )
     drive_config = build_drive_config()
     drive_status_placeholder = st.empty()
@@ -299,26 +452,85 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
 elif not drive_enabled:
     st.session_state.pop("drive_db_ready", None)
 
-st.markdown("### ¿Cómo funciona?")
-col1, col2, col3 = st.columns(3)
-col1.metric("1. Carga", "PDF / CSV / XLSX")
-col2.metric("2. Procesa", "Automático")
-col3.metric("3. Descarga", "Excel + Resumen")
+st.markdown("## Flujo de trabajo inteligente")
+flow_col1, flow_col2, flow_col3 = st.columns(3)
+with flow_col1:
+    st.markdown(
+        """
+        <div class="step-card">
+            <div class="step-badge">1</div>
+            <div class="panel-title">Carga inteligente</div>
+            <p>Sube PDFs, CSV o XLSX y validamos duplicados en segundos.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+with flow_col2:
+    st.markdown(
+        """
+        <div class="step-card">
+            <div class="step-badge">2</div>
+            <div class="panel-title">Procesamiento automático</div>
+            <p>Clasificamos transacciones y generamos salidas listas para análisis.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+with flow_col3:
+    st.markdown(
+        """
+        <div class="step-card">
+            <div class="step-badge">3</div>
+            <div class="panel-title">Reporte ejecutivo</div>
+            <p>Descarga Excel, resumen ejecutivo y base consolidada para Drive.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-uploaded_files = st.file_uploader(
-    "Documentos PDF/CSV/XLSX",
-    type=["pdf", "csv", "xls", "xlsx"],
-    accept_multiple_files=True,
+st.markdown(
+    """
+    <div class="highlight">
+        <strong>Arquitectura de diseño:</strong> bloques jerárquicos, tarjetas informativas y una
+        narrativa paso a paso para guiar al usuario desde la carga hasta la descarga.
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
-output_name = st.text_input("Nombre del archivo de salida", value="EstadoFinanciero.xlsx")
+st.markdown("## Centro de carga")
+upload_col, config_col = st.columns([2, 1])
+with upload_col:
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
+    st.markdown("<div class=\"panel-title\">Sube tus documentos</div>", unsafe_allow_html=True)
+    st.caption("Asegúrate de incluir extractos bancarios y reportes de tarjetas.")
+    uploaded_files = st.file_uploader(
+        "Documentos PDF/CSV/XLSX",
+        type=["pdf", "csv", "xls", "xlsx"],
+        accept_multiple_files=True,
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+with config_col:
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
+    st.markdown("<div class=\"panel-title\">Configuración de salida</div>", unsafe_allow_html=True)
+    output_name = st.text_input(
+        "Nombre del archivo de salida",
+        value="EstadoFinanciero.xlsx",
+    )
+    st.caption("Usa un nombre descriptivo para compartirlo fácilmente.")
+    st.markdown("</div>", unsafe_allow_html=True)
 
 if uploaded_files:
-    st.subheader("Archivos cargados")
-    st.caption("Revisa los archivos antes de procesar.")
+    st.markdown("### Archivos listos para procesar")
+    st.caption("Revisa los documentos antes de lanzar el procesamiento.")
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
     for file in uploaded_files:
         st.write(f"✅ {file.name}")
+    st.markdown("</div>", unsafe_allow_html=True)
 
+st.markdown("## Generación del estado financiero")
+st.caption("Inicia el procesamiento cuando la lista de archivos esté completa.")
 if st.button("Generar estado financiero", type="primary"):
     if not uploaded_files:
         st.warning("Sube al menos un documento para continuar.")
@@ -403,4 +615,6 @@ if st.button("Generar estado financiero", type="primary"):
                         )
                     st.text_area("Resumen ejecutivo", value=summary_text, height=220)
 
-st.caption("Consejo: incluye PDFs y tablas exportadas del banco para mayor precisión.")
+st.caption(
+    "Consejo: incluye PDFs y tablas exportadas del banco para mayor precisión y categorización."
+)
