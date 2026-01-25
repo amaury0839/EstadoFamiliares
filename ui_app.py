@@ -652,6 +652,102 @@ if menu_option == "Carga":
         )
         st.markdown("</div>", unsafe_allow_html=True)
 
+st.markdown("## Opciones de IA")
+st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
+ai_col1, ai_col2, ai_col3 = st.columns(3)
+with ai_col1:
+    use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
+with ai_col2:
+    ocr_mode_label = st.selectbox(
+        "Modo OCR IA",
+        options=["Auto (solo si falta texto)", "Forzar OCR IA"],
+        index=0,
+    )
+with ai_col3:
+    use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
+
+st.markdown("## Centro de carga")
+upload_col, config_col = st.columns([2, 1])
+with upload_col:
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
+    st.markdown("<div class=\"panel-title\">Sube tus documentos</div>", unsafe_allow_html=True)
+    st.caption("Asegúrate de incluir extractos bancarios y reportes de tarjetas.")
+    uploaded_files = st.file_uploader(
+        "Documentos PDF/CSV/XLSX",
+        type=["pdf", "csv", "xls", "xlsx"],
+        accept_multiple_files=True,
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+with config_col:
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
+    st.markdown("<div class=\"panel-title\">Configuración de salida</div>", unsafe_allow_html=True)
+    output_name = st.text_input(
+        "Nombre del archivo de salida",
+        value="EstadoFinanciero.xlsx",
+    )
+    st.caption("Usa un nombre descriptivo para compartirlo fácilmente.")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+if uploaded_files:
+    st.markdown("### Archivos listos para procesar")
+    st.caption("Revisa los documentos antes de lanzar el procesamiento.")
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
+    for file in uploaded_files:
+        st.write(f"✅ {file.name}")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+st.markdown("## Generación del estado financiero")
+st.caption("Inicia el procesamiento cuando la lista de archivos esté completa.")
+if st.button("Generar estado financiero", type="primary"):
+    if not uploaded_files:
+        st.warning("Sube al menos un documento para continuar.")
+    else:
+        sanitized_name = output_name.strip() or "EstadoFinanciero.xlsx"
+        if not sanitized_name.lower().endswith(".xlsx"):
+            sanitized_name = f"{sanitized_name}.xlsx"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            seen_names = set()
+            for file in uploaded_files:
+                original = Path(file.name)
+                suffix = original.suffix.lower()
+                if suffix not in ALLOWED_EXTENSIONS:
+                    continue
+                candidate = original.name
+                index = 1
+                while candidate in seen_names:
+                    candidate = f"{original.stem}_{index}{original.suffix}"
+                    index += 1
+                seen_names.add(candidate)
+                dest = tmp_path / candidate
+                dest.write_bytes(file.getbuffer())
+
+            output_path = tmp_path / sanitized_name
+            with st.spinner("Procesando documentos..."):
+                try:
+                    transactions, metas, duplicated_docs, logs = process_folder(
+                        str(tmp_path),
+                        str(output_path),
+                        ai_provider="gemini",
+                        gemini_api_key=gemini_api_key or None,
+                        gemini_model=gemini_model,
+                        use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                        ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                        use_ai_validation=use_ai_validation,
+                    )
+                except Exception as exc:
+                    st.error(f"No se pudo generar el archivo: {exc}")
+                else:
+                    outputs = build_outputs(transactions, metas)
+                    excel_bytes = output_path.read_bytes()
+                    summary_path = output_path.with_name(f"{output_path.stem}_Resumen.txt")
+                    summary_text = summary_path.read_text(encoding="utf-8")
+
+                    if drive_enabled and st.session_state.get("drive_ready"):
+                        create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
+                        service, error, resolved_folder_id = get_drive_service_and_folder(
+                            drive_config
     with config_col:
         st.markdown('<div class="panel">', unsafe_allow_html=True)
         st.markdown(

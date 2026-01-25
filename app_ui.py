@@ -283,9 +283,18 @@ with st.sidebar:
     model = st.text_input("Modelo OpenAI", value="gpt-4o-mini")
     st.divider()
     st.subheader("OCR con Gemini")
+    use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
+    ocr_mode_label = st.selectbox(
+        "Modo OCR IA",
+        options=["Auto (solo si falta texto)", "Forzar OCR IA"],
+        index=0,
+    )
     gemini_default = os.getenv("GEMINI_API_KEY", "")
     gemini_api_key = st.text_input("GEMINI_API_KEY", value=gemini_default, type="password")
     gemini_model = st.text_input("Modelo Gemini", value="gemini-1.5-flash")
+    st.divider()
+    st.subheader("Validación con IA")
+    use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
     st.divider()
     st.header("Google Drive")
     drive_enabled = st.toggle(
@@ -376,6 +385,46 @@ if menu_option == "Carga":
                     drive_status_placeholder=drive_status_placeholder,
                     guardar_historico=guardar_historico,
                 )
+            elif event == "file_error":
+                logs_preview.append(f"⚠️ Error en {payload.get('filename')}: {payload.get('error')}")
+            elif event == "file_end":
+                logs_preview.append(f"✔️ Archivo terminado: {payload.get('filename')}")
+
+            total_files = max(progress_state["total_files"], 1)
+            if event == "file_end":
+                progress_value = (progress_state["file_index"]) / total_files
+            elif progress_state["total_pages"]:
+                progress_value = (
+                    (progress_state["file_index"] - 1)
+                    + (progress_state["page"] / progress_state["total_pages"])
+                ) / total_files
+            else:
+                progress_value = (progress_state["file_index"] - 1) / total_files
+
+            progress_bar.progress(min(max(progress_value, 0.0), 1.0))
+            if logs_preview:
+                log_placeholder.markdown("\n".join(logs_preview[-10:]))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for uploaded in uploaded_files:
+                target_path = os.path.join(temp_dir, uploaded.name)
+                with open(target_path, "wb") as handle:
+                    handle.write(uploaded.getbuffer())
+
+            output_path = os.path.join(temp_dir, "EstadoFinanciero.xlsx")
+            transactions, metas, duplicated_docs, logs = process_folder(
+                temp_dir,
+                output_path,
+                use_ai=use_ai,
+                ai_provider="gemini" if ai_provider == "Gemini" else "openai",
+                openai_model=model,
+                openai_api_key=api_key or None,
+                gemini_api_key=gemini_api_key or None,
+                gemini_model=gemini_model,
+                progress_callback=progress_callback if mostrar_progreso_pdf else None,
+                use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                use_ai_validation=use_ai_validation,
             st.session_state["processed_hashes"] = processed_hashes.union(new_hashes)
             st.success(
                 "Archivos procesados. "

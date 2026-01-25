@@ -13,6 +13,7 @@ import base64
 import datetime as dt
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -349,6 +350,12 @@ def gemini_ocr_text_from_pdf(path: str, api_key: str, model: str) -> str:
             }
         ]
     }
+    return gemini_generate_content(api_key, model, payload)
+
+
+def gemini_generate_content(api_key: str, model: str, payload: Dict[str, object]) -> str:
+    if not api_key:
+        return ""
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
@@ -367,6 +374,34 @@ def gemini_ocr_text_from_pdf(path: str, api_key: str, model: str) -> str:
         return ""
     text_parts = [part.get("text", "") for part in content if isinstance(part, dict)]
     return "\n".join(part for part in text_parts if part).strip()
+
+
+def gemini_ocr_text_from_image(image_bytes: bytes, api_key: str, model: str) -> str:
+    if not api_key:
+        return ""
+    encoded = base64.b64encode(image_bytes).decode("utf-8")
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            "Extrae el texto legible de la imagen (estado de cuenta o factura). "
+                            "Devuelve solo el texto sin markdown ni etiquetas."
+                        )
+                    },
+                    {
+                        "inline_data": {
+                            "mime_type": "image/png",
+                            "data": encoded,
+                        }
+                    },
+                ],
+            }
+        ]
+    }
+    return gemini_generate_content(api_key, model, payload)
 
 
 def ocr_text_from_page(page: pdfplumber.page.Page) -> str:
@@ -394,6 +429,8 @@ def extract_text_from_pdf(
     gemini_api_key: Optional[str] = None,
     gemini_model: str = "gemini-1.5-flash",
     progress_callback: ProgressCallback = None,
+    use_ai_ocr: bool = False,
+    ocr_mode: str = "auto",
 ) -> str:
     texts = []
     with pdfplumber.open(path) as pdf:
@@ -402,6 +439,21 @@ def extract_text_from_pdf(
             text = extract_page_text(page)
             if len(text.strip()) < 40:
                 text = text + "\n" + ocr_text_from_page(page)
+            if use_ai_ocr and gemini_api_key:
+                if ocr_mode == "force" or len(text.strip()) < 80:
+                    try:
+                        image = page.to_image(resolution=300).original
+                        buffer = io.BytesIO()
+                        image.save(buffer, format="PNG")
+                        ai_text = gemini_ocr_text_from_image(
+                            buffer.getvalue(),
+                            gemini_api_key,
+                            gemini_model,
+                        )
+                    except Exception:
+                        ai_text = ""
+                    if ai_text:
+                        text = text + "\n" + ai_text
             texts.append(text)
             notify_progress(
                 progress_callback,
@@ -415,7 +467,7 @@ def extract_text_from_pdf(
             if len("\n".join(texts).strip()) >= 200:
                 break
     combined = "\n".join(texts).strip()
-    if len(combined) >= 40:
+    if len(combined) >= 40 and not (use_ai_ocr and ocr_mode == "force"):
         return combined
     notify_progress(
         progress_callback,
@@ -557,6 +609,10 @@ def extract_transactions_from_pdf(
     path: str,
     fallback_year: Optional[int] = None,
     progress_callback: ProgressCallback = None,
+    use_ai_ocr: bool = False,
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = "gemini-1.5-flash",
+    ocr_mode: str = "auto",
 ) -> pd.DataFrame:
     rows = []
     with pdfplumber.open(path) as pdf:
@@ -567,6 +623,21 @@ def extract_transactions_from_pdf(
                 text = extract_page_text(page)
                 if len(text.strip()) < 40:
                     text = text + "\n" + ocr_text_from_page(page)
+                if use_ai_ocr and gemini_api_key:
+                    if ocr_mode == "force" or len(text.strip()) < 80:
+                        try:
+                            image = page.to_image(resolution=300).original
+                            buffer = io.BytesIO()
+                            image.save(buffer, format="PNG")
+                            ai_text = gemini_ocr_text_from_image(
+                                buffer.getvalue(),
+                                gemini_api_key,
+                                gemini_model,
+                            )
+                        except Exception:
+                            ai_text = ""
+                        if ai_text:
+                            text = text + "\n" + ai_text
                 parsed = parse_transactions_from_text(text, fallback_year=fallback_year)
                 if not parsed.empty:
                     rows.append(parsed)
@@ -608,6 +679,163 @@ def categorize_transaction(description: str, amount: float, rules: Dict[str, Tup
     if amount > 0:
         return "Ingresos", "Otros", 0.6, ["Ingresos/Salario", "Ingresos/Bonos", "Ingresos/Intereses"]
     return "Otros", "Miscelaneo", 0.5, ["Alimentacion/Restaurantes", "Compras/Hogar", "Transporte/Combustible"]
+
+
+def extract_json_payload(text: str) -> Optional[object]:
+    if not text:
+        return None
+    match = re.search(r"(\{.*\}|\[.*\])", text, re.DOTALL)
+    candidate = match.group(1) if match else text
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+
+
+def openai_chat_completion(
+    api_key: str,
+    model: str,
+    messages: List[Dict[str, str]],
+    temperature: float = 0.2,
+    max_tokens: int = 300,
+) -> str:
+    if not api_key:
+        return ""
+    payload = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "messages": messages,
+    }
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        "https://api.openai.com/v1/chat/completions",
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            body = response.read().decode("utf-8")
+    except urllib.error.URLError:
+        return ""
+    try:
+        content = json.loads(body)["choices"][0]["message"]["content"]
+    except (KeyError, json.JSONDecodeError, IndexError, TypeError):
+        return ""
+    return content or ""
+
+
+def ai_extract_transactions_from_text(
+    text: str,
+    provider: str,
+    openai_api_key: Optional[str],
+    openai_model: str,
+    gemini_api_key: Optional[str],
+    gemini_model: str,
+) -> List[Dict[str, object]]:
+    if not text:
+        return []
+    snippet = text.strip()
+    if len(snippet) > 12000:
+        snippet = snippet[:12000]
+    prompt = (
+        "Extrae transacciones bancarias del texto siguiente. "
+        "Responde solo en JSON con un objeto: {\"transactions\": [ ... ]}. "
+        "Cada transacción debe incluir fecha (YYYY-MM-DD), descripcion, monto (numero, "
+        "negativo para cargos, positivo para abonos) y confianza (0-1)."
+        "\n\nTexto:\n"
+        f"{snippet}"
+    )
+    raw = ""
+    if provider == "gemini":
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600},
+        }
+        raw = gemini_generate_content(gemini_api_key or "", gemini_model, payload)
+    else:
+        raw = openai_chat_completion(
+            openai_api_key or "",
+            openai_model,
+            [
+                {
+                    "role": "system",
+                    "content": "Eres un asistente que extrae transacciones financieras con precisión.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.1,
+            max_tokens=600,
+        )
+    payload = extract_json_payload(raw)
+    if isinstance(payload, dict):
+        items = payload.get("transactions") or []
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        items = []
+    transactions = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        date_val = normalize_date(item.get("fecha"))
+        description = str(item.get("descripcion") or "").strip()
+        amount = normalize_amount(item.get("monto"))
+        if date_val and description and amount is not None:
+            transactions.append(
+                {
+                    "fecha": date_val,
+                    "descripcion": description,
+                    "monto": float(amount),
+                    "confianza": float(item.get("confianza") or 0.6),
+                }
+            )
+    return transactions
+
+
+def reconcile_ai_validation(
+    extracted: pd.DataFrame,
+    ai_transactions: List[Dict[str, object]],
+    max_missing_logs: int = 5,
+) -> Tuple[pd.DataFrame, List[Dict[str, str]]]:
+    if extracted.empty:
+        return extracted, []
+    extracted = extracted.copy()
+    extracted["validacion_ia"] = "sin_validar"
+    if not ai_transactions:
+        return extracted, []
+    def normalize_key(date_val: str, desc: str, amount: float) -> Tuple[str, str, float]:
+        clean_desc = " ".join(str(desc).lower().split())
+        return date_val, clean_desc, round(float(amount), 2)
+
+    ai_keys = {
+        normalize_key(tx["fecha"], tx["descripcion"], tx["monto"])
+        for tx in ai_transactions
+        if tx.get("fecha") and tx.get("descripcion") and tx.get("monto") is not None
+    }
+    extracted_keys = []
+    for idx, row in extracted.iterrows():
+        key = normalize_key(row.get("fecha"), row.get("descripcion"), row.get("monto"))
+        extracted_keys.append(key)
+        if key in ai_keys:
+            extracted.at[idx, "validacion_ia"] = "confirmado"
+        else:
+            extracted.at[idx, "validacion_ia"] = "no_confirmado"
+
+    missing_logs = []
+    missing = [key for key in ai_keys if key not in set(extracted_keys)]
+    for date_val, desc, amount in missing[:max_missing_logs]:
+        missing_logs.append(
+            {
+                "archivo": "",
+                "error": f"IA detectó transacción no extraída: {date_val} | {desc} | {amount}",
+            }
+        )
+    return extracted, missing_logs
 
 
 def ai_categorize_transaction(
@@ -814,6 +1042,7 @@ def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict
             "subcategoria",
             "confianza",
             "alternativas",
+            "validacion_ia",
             "titular",
             "cuenta",
             "documento",
@@ -903,6 +1132,9 @@ def process_folder(
     gemini_api_key: Optional[str] = None,
     gemini_model: str = "gemini-1.5-flash",
     progress_callback: ProgressCallback = None,
+    use_ai_ocr: bool = False,
+    ocr_mode: str = "auto",
+    use_ai_validation: bool = False,
 ) -> Tuple[pd.DataFrame, List[DocumentMeta], List[Dict[str, str]], List[Dict[str, str]]]:
     metas = []
     logs = []
@@ -939,6 +1171,8 @@ def process_folder(
                 gemini_api_key=gemini_api_key,
                 gemini_model=gemini_model,
                 progress_callback=progress_callback,
+                use_ai_ocr=use_ai_ocr,
+                ocr_mode=ocr_mode,
             )
         meta = detect_metadata(text, filename, path)
         metas.append(meta)
@@ -949,10 +1183,33 @@ def process_folder(
                     path,
                     fallback_year=fallback_year,
                     progress_callback=progress_callback,
+                    use_ai_ocr=use_ai_ocr,
+                    gemini_api_key=gemini_api_key,
+                    gemini_model=gemini_model,
+                    ocr_mode=ocr_mode,
                 )
             else:
                 df = extract_transactions_from_df(read_table_file(path))
+            if use_ai_validation and text:
+                ai_transactions = ai_extract_transactions_from_text(
+                    text,
+                    provider=ai_provider,
+                    openai_api_key=openai_api_key,
+                    openai_model=openai_model,
+                    gemini_api_key=gemini_api_key,
+                    gemini_model=gemini_model,
+                )
+                df, validation_logs = reconcile_ai_validation(df, ai_transactions)
+                for entry in validation_logs:
+                    logs.append(
+                        {
+                            "archivo": path,
+                            "error": entry.get("error", "Validación IA incompleta."),
+                        }
+                    )
             if not df.empty:
+                if "validacion_ia" not in df.columns:
+                    df["validacion_ia"] = "sin_validar"
                 df["documento"] = path
                 df["cuenta"] = meta.product
                 df["moneda"] = meta.currency or BASE_CURRENCY
@@ -1143,6 +1400,22 @@ def main() -> None:
         help="API key Gemini (o usa GEMINI_API_KEY).",
     )
     parser.add_argument(
+        "--use-ai-ocr",
+        action="store_true",
+        help="Usar OCR con IA (Gemini) para reforzar la lectura de PDFs.",
+    )
+    parser.add_argument(
+        "--ocr-mode",
+        choices=("auto", "force"),
+        default="auto",
+        help="auto: solo OCR IA cuando falte texto. force: OCR IA en todas las páginas.",
+    )
+    parser.add_argument(
+        "--use-ai-validation",
+        action="store_true",
+        help="Validar transacciones con IA a partir del texto OCR.",
+    )
+    parser.add_argument(
         "--save-history",
         action="store_true",
         help="Guardar transacciones y documentos procesados en el histórico local.",
@@ -1160,6 +1433,9 @@ def main() -> None:
         openai_api_key=os.getenv("OPENAI_API_KEY"),
         gemini_api_key=args.gemini_api_key or None,
         gemini_model=args.gemini_model,
+        use_ai_ocr=args.use_ai_ocr,
+        ocr_mode=args.ocr_mode,
+        use_ai_validation=args.use_ai_validation,
     )
     if args.save_history:
         save_history(transactions, metas)
