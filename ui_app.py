@@ -239,7 +239,11 @@ def append_sqlite_history(
     with sqlite3.connect(db_path) as conn:
         existing_ids: set[str] = set()
         if table_exists(conn, "transacciones"):
-            existing_ids = set(pd.read_sql("SELECT id FROM transacciones", conn)["id"])
+            try:
+                existing_ids = set(pd.read_sql("SELECT id FROM transacciones", conn)["id"])
+            except (pd.errors.DatabaseError, sqlite3.DatabaseError):
+                conn.execute("DROP TABLE IF EXISTS transacciones")
+                existing_ids = set()
         new_transactions = history_transactions
         if existing_ids:
             new_transactions = history_transactions[
@@ -257,9 +261,12 @@ def append_sqlite_history(
         documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
         if not documentos_df.empty:
             if table_exists(conn, "documentos"):
-                existing_docs = pd.read_sql("SELECT * FROM documentos", conn)
-                documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
-                documentos_df = documentos_df.drop_duplicates(subset=["hash", "path"])
+                try:
+                    existing_docs = pd.read_sql("SELECT * FROM documentos", conn)
+                    documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
+                    documentos_df = documentos_df.drop_duplicates(subset=["hash", "path"])
+                except (pd.errors.DatabaseError, sqlite3.DatabaseError):
+                    conn.execute("DROP TABLE IF EXISTS documentos")
             documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
 
         if duplicated_docs:
