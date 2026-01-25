@@ -189,34 +189,6 @@ def _resolve_drive_context(
         return shared_drive_as_folder_id, shared_drive_as_drive_id, None
 
     return None, shared_drive_as_drive_id, None
-    inferred_from_folder = None
-    if folder_id:
-        inferred_from_folder = _infer_shared_drive_id(service, folder_id)
-    inferred_from_shared = None
-    if shared_drive_id:
-        inferred_from_shared = _infer_shared_drive_id(service, shared_drive_id)
-
-    resolved_folder_id = folder_id
-    resolved_drive_id = None
-
-    if inferred_from_shared and not folder_id:
-        resolved_folder_id = shared_drive_id
-        resolved_drive_id = inferred_from_shared
-    elif inferred_from_shared and inferred_from_folder:
-        if inferred_from_shared != inferred_from_folder:
-            return (
-                None,
-                None,
-                "GOOGLE_DRIVE_FOLDER_ID no pertenece a la unidad compartida indicada.",
-            )
-
-    if not resolved_drive_id:
-        resolved_drive_id = inferred_from_folder or inferred_from_shared
-
-    if not resolved_drive_id and shared_drive_id:
-        resolved_drive_id = shared_drive_id
-
-    return resolved_folder_id, resolved_drive_id, None
 
 
 def find_file_in_folder(
@@ -225,15 +197,7 @@ def find_file_in_folder(
     _, resolved_drive_id, error = _resolve_drive_context(service, folder_id, shared_drive_id)
     if error:
         return None
-    _, resolved_drive_id, _ = _resolve_drive_context(service, folder_id, shared_drive_id)
-def find_file_in_folder(
-    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
-) -> Optional[str]:
     resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
-def find_file_in_folder(
-    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
-) -> Optional[str]:
-    resolved_drive_id = shared_drive_id or _infer_shared_drive_id(service, folder_id)
     query = f"'{folder_id}' in parents and name='{filename}' and trashed=false"
     list_kwargs = {
         "q": query,
@@ -287,7 +251,6 @@ def upload_file(
     if error:
         return False, error
     resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
-    resolved_drive_id = shared_drive_id or _infer_shared_drive_id(service, folder_id)
     try:
         file_id = find_file_in_folder(service, folder_id, filename, resolved_drive_id)
     except HttpError as exc:
