@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 
@@ -111,9 +112,12 @@ def upload_file(
 ) -> Tuple[bool, Optional[str]]:
     file_id = find_file_in_folder(service, folder_id, filename)
     media = MediaFileUpload(local_path, mimetype=mime_type, resumable=False)
-    if file_id:
-        service.files().update(fileId=file_id, media_body=media).execute()
+    try:
+        if file_id:
+            service.files().update(fileId=file_id, media_body=media).execute()
+            return True, None
+        metadata = {"name": filename, "parents": [folder_id]}
+        service.files().create(body=metadata, media_body=media, fields="id").execute()
         return True, None
-    metadata = {"name": filename, "parents": [folder_id]}
-    service.files().create(body=metadata, media_body=media, fields="id").execute()
-    return True, None
+    except HttpError as exc:
+        return False, f"Error al subir a Google Drive: {exc}"
