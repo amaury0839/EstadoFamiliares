@@ -222,6 +222,20 @@ def load_history(history_dir: Optional[str] = None) -> pd.DataFrame:
     return pd.read_csv(transactions_path)
 
 
+def clear_history(history_dir: Optional[str] = None) -> Dict[str, int]:
+    target_dir = ensure_history_dir(history_dir)
+    transactions_path = os.path.join(target_dir, HISTORY_TRANSACTIONS_FILE)
+    documents_path = os.path.join(target_dir, HISTORY_DOCUMENTS_FILE)
+    removed = {"transacciones": 0, "documentos": 0}
+    if os.path.exists(transactions_path):
+        os.remove(transactions_path)
+        removed["transacciones"] = 1
+    if os.path.exists(documents_path):
+        os.remove(documents_path)
+        removed["documentos"] = 1
+    return removed
+
+
 def normalize_date(value: str) -> Optional[str]:
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None

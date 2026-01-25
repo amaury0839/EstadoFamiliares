@@ -331,3 +331,48 @@ def get_drive_file_info(
     if not isinstance(metadata, dict):
         return None, "Respuesta inesperada al obtener metadata de Google Drive."
     return metadata, None
+
+
+def delete_file_in_folder(
+    service: object,
+    folder_id: str,
+    filename: str,
+    shared_drive_id: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
+    _, resolved_drive_id, error = _resolve_drive_context(service, folder_id, shared_drive_id)
+    if error:
+        return False, error
+    resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
+    try:
+        file_id = find_file_in_folder(service, folder_id, filename, resolved_drive_id)
+    except HttpError as exc:
+        return False, f"Error al buscar el archivo en Google Drive: {exc}"
+    if not file_id:
+        return True, "No hay archivo para eliminar en Drive."
+    try:
+        service.files().delete(fileId=file_id, supportsAllDrives=True).execute()
+    except HttpError as exc:
+        return False, f"No se pudo eliminar la BD en Google Drive: {exc}"
+    return True, "BD eliminada en Google Drive."
+
+
+def validate_drive_connection(service: object, config: DriveConfig) -> Tuple[bool, str]:
+    drive_name = ""
+    if config.shared_drive_id:
+        drive_id = _normalize_shared_drive_id(service, config.shared_drive_id, config.folder_id)
+        if drive_id:
+            try:
+                drive_info = service.drives().get(driveId=drive_id, fields="id,name").execute()
+                drive_name = str(drive_info.get("name") or "")
+            except HttpError as exc:
+                return False, f"Error al acceder a la unidad compartida: {exc}"
+
+    folder_id, error = resolve_folder_id(service, config)
+    if error:
+        return False, error
+    message = "Conexión exitosa"
+    if drive_name:
+        message += f" a la unidad compartida '{drive_name}'."
+    if folder_id:
+        message += f" Carpeta ID: {folder_id}."
+    return True, message
