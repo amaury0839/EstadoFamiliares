@@ -59,7 +59,9 @@ HOLDER_RE = re.compile(r"titular[:\s]*([A-Za-zÁÉÍÓÚÑ\s]+)", re.IGNORECASE)
 LINE_TRANSACTION_RE = re.compile(
     r"(?P<date>\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)\s+"
     r"(?P<desc>.+?)\s+"
-    r"(?P<amount>\(?-?[\d,]+(?:\.\d{2})?\)?)$"
+    r"(?P<amount>[-+(\$€£]?\s?[\d,.]+(?:\.\d{2})?\)?-?)\s*"
+    r"(?P<suffix>CR|DR|CREDITO|DEBITO|ABONO|CARGO)?$",
+    re.IGNORECASE,
 )
 
 CATEGORY_CATALOG = [
@@ -289,13 +291,22 @@ def normalize_amount(value: str) -> Optional[float]:
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    cleaned = re.sub(r"[^0-9,.-]", "", str(value))
+    raw = str(value).strip()
+    negative = False
+    if raw.endswith("-"):
+        negative = True
+        raw = raw[:-1]
+    if raw.startswith("(") and raw.endswith(")"):
+        negative = True
+        raw = raw[1:-1]
+    cleaned = re.sub(r"[^0-9,.-]", "", raw)
     if cleaned.count(",") > 1 and "." not in cleaned:
         cleaned = cleaned.replace(",", "")
     if cleaned.count(",") == 1 and cleaned.count(".") == 0:
         cleaned = cleaned.replace(",", ".")
     try:
-        return float(cleaned)
+        amount = float(cleaned)
+        return -abs(amount) if negative else amount
     except ValueError:
         return None
 
@@ -594,8 +605,14 @@ def parse_transactions_from_text(text: str, fallback_year: Optional[int] = None)
         if not date_val:
             continue
         description = match.group("desc").strip("- ")
-        raw_amount = match.group("amount").replace("(", "-").replace(")", "")
+        raw_amount = match.group("amount")
         amount = normalize_amount(raw_amount)
+        suffix = (match.group("suffix") or "").strip().lower()
+        if amount is not None and suffix:
+            if suffix in {"dr", "debito", "cargo"}:
+                amount = -abs(amount)
+            elif suffix in {"cr", "credito", "abono"}:
+                amount = abs(amount)
         if description and amount is not None:
             rows.append({
                 "fecha": date_val,
@@ -618,8 +635,9 @@ def extract_transactions_from_pdf(
     with pdfplumber.open(path) as pdf:
         total_pages = len(pdf.pages)
         for page_index, page in enumerate(pdf.pages, start=1):
-            table = page.extract_table()
-            if not table:
+            tables = page.extract_tables() or []
+            page_rows = 0
+            if not tables:
                 text = extract_page_text(page)
                 if len(text.strip()) < 40:
                     text = text + "\n" + ocr_text_from_page(page)
@@ -641,6 +659,7 @@ def extract_transactions_from_pdf(
                 parsed = parse_transactions_from_text(text, fallback_year=fallback_year)
                 if not parsed.empty:
                     rows.append(parsed)
+                    page_rows = int(parsed.shape[0])
                 notify_progress(
                     progress_callback,
                     {
@@ -648,14 +667,30 @@ def extract_transactions_from_pdf(
                         "path": path,
                         "page": page_index,
                         "total_pages": total_pages,
-                        "rows": int(parsed.shape[0]) if not parsed.empty else 0,
+                        "rows": page_rows,
                     },
                 )
                 continue
-            df = pd.DataFrame(table[1:], columns=table[0])
-            extracted = extract_transactions_from_df(df)
-            if not extracted.empty:
-                rows.append(extracted)
+            extracted_any = False
+            for table in tables:
+                if not table or len(table) < 2:
+                    continue
+                header = [
+                    (cell or "").strip() if isinstance(cell, str) else (cell or "")
+                    for cell in table[0]
+                ]
+                df = pd.DataFrame(table[1:], columns=header)
+                extracted = extract_transactions_from_df(df)
+                if not extracted.empty:
+                    rows.append(extracted)
+                    extracted_any = True
+                    page_rows += int(extracted.shape[0])
+            if not extracted_any:
+                text = extract_page_text(page)
+                parsed = parse_transactions_from_text(text, fallback_year=fallback_year)
+                if not parsed.empty:
+                    rows.append(parsed)
+                    page_rows = int(parsed.shape[0])
             notify_progress(
                 progress_callback,
                 {
@@ -663,7 +698,7 @@ def extract_transactions_from_pdf(
                     "path": path,
                     "page": page_index,
                     "total_pages": total_pages,
-                    "rows": int(extracted.shape[0]) if not extracted.empty else 0,
+                    "rows": page_rows,
                 },
             )
     if not rows:

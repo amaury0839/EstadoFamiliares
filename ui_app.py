@@ -302,6 +302,9 @@ def ingest_uploaded_files(
     db_path: str,
     gemini_api_key: str,
     gemini_model: str,
+    use_ai_ocr: bool,
+    ocr_mode: str,
+    use_ai_validation: bool,
     drive_enabled: bool,
     drive_config: DriveConfig,
     drive_status_placeholder,
@@ -318,6 +321,9 @@ def ingest_uploaded_files(
             str(output_path),
             gemini_api_key=gemini_api_key or None,
             gemini_model=gemini_model,
+            use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+            ocr_mode=ocr_mode,
+            use_ai_validation=use_ai_validation,
         )
 
         counts = append_sqlite_history(
@@ -829,6 +835,9 @@ if uploaded_files:
                 local_db_path,
                 gemini_api_key,
                 gemini_model,
+                use_ai_ocr,
+                "force" if "Forzar" in ocr_mode_label else "auto",
+                use_ai_validation,
                 drive_enabled,
                 drive_config,
                 drive_status_placeholder,

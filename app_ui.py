@@ -208,6 +208,9 @@ def ingest_uploaded_files(
     openai_api_key: Optional[str],
     gemini_api_key: Optional[str],
     gemini_model: str,
+    use_ai_ocr: bool,
+    ocr_mode: str,
+    use_ai_validation: bool,
     drive_enabled: bool,
     drive_config: DriveConfig,
     drive_status_placeholder,
@@ -229,6 +232,9 @@ def ingest_uploaded_files(
             openai_api_key=openai_api_key,
             gemini_api_key=gemini_api_key,
             gemini_model=gemini_model,
+            use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+            ocr_mode=ocr_mode,
+            use_ai_validation=use_ai_validation,
         )
 
         counts = append_sqlite_history(
@@ -413,51 +419,14 @@ if menu_option == "Carga":
                     openai_api_key=api_key if use_ai else None,
                     gemini_api_key=gemini_api_key or None,
                     gemini_model=gemini_model,
+                    use_ai_ocr=use_ai_ocr,
+                    ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                    use_ai_validation=use_ai_validation,
                     drive_enabled=drive_enabled,
                     drive_config=drive_config,
                     drive_status_placeholder=drive_status_placeholder,
                     guardar_historico=guardar_historico,
                 )
-            elif event == "file_error":
-                logs_preview.append(f"⚠️ Error en {payload.get('filename')}: {payload.get('error')}")
-            elif event == "file_end":
-                logs_preview.append(f"✔️ Archivo terminado: {payload.get('filename')}")
-
-            total_files = max(progress_state["total_files"], 1)
-            if event == "file_end":
-                progress_value = (progress_state["file_index"]) / total_files
-            elif progress_state["total_pages"]:
-                progress_value = (
-                    (progress_state["file_index"] - 1)
-                    + (progress_state["page"] / progress_state["total_pages"])
-                ) / total_files
-            else:
-                progress_value = (progress_state["file_index"] - 1) / total_files
-
-            progress_bar.progress(min(max(progress_value, 0.0), 1.0))
-            if logs_preview:
-                log_placeholder.markdown("\n".join(logs_preview[-10:]))
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            for uploaded in uploaded_files:
-                target_path = os.path.join(temp_dir, uploaded.name)
-                with open(target_path, "wb") as handle:
-                    handle.write(uploaded.getbuffer())
-
-            output_path = os.path.join(temp_dir, "EstadoFinanciero.xlsx")
-            transactions, metas, duplicated_docs, logs = process_folder(
-                temp_dir,
-                output_path,
-                use_ai=use_ai,
-                ai_provider="gemini" if ai_provider == "Gemini" else "openai",
-                openai_model=model,
-                openai_api_key=api_key or None,
-                gemini_api_key=gemini_api_key or None,
-                gemini_model=gemini_model,
-                progress_callback=progress_callback if mostrar_progreso_pdf else None,
-                use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
-                ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
-                use_ai_validation=use_ai_validation,
             st.session_state["processed_hashes"] = processed_hashes.union(new_hashes)
             st.success(
                 "Archivos procesados. "
@@ -543,6 +512,9 @@ if menu_option == "Carga":
                     gemini_api_key=gemini_api_key or None,
                     gemini_model=gemini_model,
                     progress_callback=progress_callback if mostrar_progreso_pdf else None,
+                    use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                    ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                    use_ai_validation=use_ai_validation,
                 )
                 progress_bar.progress(1.0)
                 status.update(label="Procesamiento completado.", state="complete", expanded=False)
