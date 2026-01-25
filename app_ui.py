@@ -12,6 +12,7 @@ import streamlit as st
 from estado_financiero import (
     HISTORY_DIR,
     build_outputs,
+    clear_history,
     generate_summary,
     load_history,
     prepare_history_transactions,
@@ -20,12 +21,14 @@ from estado_financiero import (
 )
 from google_drive_sync import (
     DriveConfig,
+    delete_file_in_folder,
     download_file,
     find_file_in_folder,
     get_drive_file_info,
     get_drive_service,
     resolve_folder_id,
     upload_file,
+    validate_drive_connection,
 )
 
 
@@ -127,6 +130,19 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[Optional[object],
 def get_local_db_path(drive_enabled: bool, drive_db_name: str) -> str:
     os.makedirs(HISTORY_DIR, exist_ok=True)
     return os.path.join(HISTORY_DIR, drive_db_name)
+
+
+def reset_local_data(db_path: str) -> Dict[str, int]:
+    removed = {"db": 0}
+    if os.path.exists(db_path):
+        os.remove(db_path)
+        removed["db"] = 1
+    clear_history()
+    st.session_state["processed_hashes"] = set()
+    st.session_state.pop("drive_last_sync", None)
+    st.session_state.pop("drive_last_remote_modified", None)
+    st.session_state.pop("drive_last_uploaded_mtime", None)
+    return removed
 
 
 def parse_drive_timestamp(value: str) -> float:
@@ -454,6 +470,49 @@ local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 guardar_historico = True
 mostrar_historico = True
 mostrar_progreso_pdf = True
+
+with st.sidebar:
+    st.divider()
+    st.subheader("Validación Drive")
+    if st.button("Validar conexión con Drive", key="drive_validate"):
+        if not drive_enabled:
+            st.warning("Activa la sincronización para validar la conexión.")
+        else:
+            with st.spinner("Validando conexión con Google Drive..."):
+                service, error, _ = get_drive_service_and_folder(drive_config)
+                if error:
+                    st.warning(error)
+                else:
+                    ok, message = validate_drive_connection(service, drive_config)
+                    if ok:
+                        st.success(message)
+                    else:
+                        st.warning(message)
+
+    st.subheader("Reinicio de datos")
+    confirm_reset = st.checkbox(
+        "Entiendo que se borrarán la BD local, el histórico y la BD en Drive.",
+        value=False,
+        key="reset_confirm",
+    )
+    if st.button("Borrar todo y empezar de 0", disabled=not confirm_reset):
+        reset_local_data(local_db_path)
+        if drive_enabled:
+            service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+            if error:
+                st.warning(error)
+            else:
+                ok, message = delete_file_in_folder(
+                    service,
+                    resolved_folder_id,
+                    drive_config.db_name,
+                    shared_drive_id=drive_config.shared_drive_id,
+                )
+                if ok:
+                    st.success(message)
+                else:
+                    st.warning(message)
+        st.success("Información local reiniciada. Ya puedes empezar de cero.")
 
 if drive_enabled and "drive_db_ready" not in st.session_state:
     with st.spinner("Conectando con Google Drive..."):
