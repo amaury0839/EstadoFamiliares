@@ -74,7 +74,29 @@ def create_sqlite_db(
     duplicated_docs: List[Dict[str, str]],
     logs: List[Dict[str, str]],
 ) -> None:
+    document_columns = [
+        "path",
+        "institution",
+        "product",
+        "last4",
+        "currency",
+        "period",
+        "statement_date",
+        "due_date",
+        "holder",
+        "doc_type",
+        "status",
+        "hash",
+    ]
     documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
+    if documentos_df.empty:
+        documentos_df = pd.DataFrame(columns=document_columns)
+    dup_df = pd.DataFrame(duplicated_docs)
+    if dup_df.empty:
+        dup_df = pd.DataFrame(columns=["documento", "duplicado_de"])
+    log_df = pd.DataFrame(logs)
+    if log_df.empty:
+        log_df = pd.DataFrame(columns=["archivo", "error"])
     with sqlite3.connect(db_path) as conn:
         outputs["Transacciones"].to_sql("transacciones", conn, if_exists="replace", index=False)
         outputs["PnL_Mensual"].to_sql("pnl_mensual", conn, if_exists="replace", index=False)
@@ -86,10 +108,8 @@ def create_sqlite_db(
             "pendientes_revision", conn, if_exists="replace", index=False
         )
         documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
-        pd.DataFrame(duplicated_docs).to_sql(
-            "documentos_duplicados", conn, if_exists="replace", index=False
-        )
-        pd.DataFrame(logs).to_sql("logs", conn, if_exists="replace", index=False)
+        dup_df.to_sql("documentos_duplicados", conn, if_exists="replace", index=False)
+        log_df.to_sql("logs", conn, if_exists="replace", index=False)
 
 
 def get_drive_service_and_folder(config: DriveConfig) -> tuple[Optional[object], Optional[str], str]:
