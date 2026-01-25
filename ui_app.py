@@ -1,19 +1,19 @@
-import hashlib
 import json
 import os
 import sqlite3
-import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import pandas as pd
 import streamlit as st
 
-from estado_financiero import HISTORY_DIR, build_outputs, prepare_history_transactions, process_folder
+from estado_financiero import HISTORY_DIR, build_outputs, process_folder
 from google_drive_sync import (
     DriveConfig,
     download_file,
@@ -28,6 +28,8 @@ from google_drive_sync import (
 ALLOWED_EXTENSIONS = {".pdf", ".csv", ".xls", ".xlsx"}
 DEFAULT_USERNAME = "aangeles"
 DEFAULT_PASSWORD = "123angeles"
+UPLOADS_DIR = os.path.join(HISTORY_DIR, "uploads")
+EXECUTOR = ThreadPoolExecutor(max_workers=1)
 
 
 def get_secret_value(name: str, default: str = "") -> str:
@@ -331,64 +333,6 @@ def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return conn.execute(query, (table_name,)).fetchone() is not None
 
 
-def append_sqlite_history(
-    db_path: str,
-    transactions: pd.DataFrame,
-    metas: list,
-    duplicated_docs: list[dict[str, str]],
-    logs: list[dict[str, str]],
-) -> dict[str, int]:
-    history_transactions = prepare_history_transactions(transactions)
-    if history_transactions.empty and not metas:
-        return {"transacciones": 0, "documentos": 0}
-
-    with sqlite3.connect(db_path) as conn:
-        existing_ids: set[str] = set()
-        if table_exists(conn, "transacciones"):
-            try:
-                existing_ids = set(pd.read_sql("SELECT id FROM transacciones", conn)["id"])
-            except (pd.errors.DatabaseError, sqlite3.DatabaseError):
-                conn.execute("DROP TABLE IF EXISTS transacciones")
-                existing_ids = set()
-        new_transactions = history_transactions
-        if existing_ids:
-            new_transactions = history_transactions[
-                ~history_transactions["id"].isin(existing_ids)
-            ]
-
-        if not new_transactions.empty:
-            sanitize_for_sqlite(new_transactions).to_sql(
-                "transacciones",
-                conn,
-                if_exists="append" if existing_ids else "replace",
-                index=False,
-            )
-
-        documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
-        if not documentos_df.empty:
-            if table_exists(conn, "documentos"):
-                try:
-                    existing_docs = pd.read_sql("SELECT * FROM documentos", conn)
-                    documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
-                    documentos_df = documentos_df.drop_duplicates(subset=["hash", "path"])
-                except (pd.errors.DatabaseError, sqlite3.DatabaseError):
-                    conn.execute("DROP TABLE IF EXISTS documentos")
-            documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
-
-        if duplicated_docs:
-            dup_df = pd.DataFrame(duplicated_docs)
-            dup_df.to_sql("documentos_duplicados", conn, if_exists="append", index=False)
-
-        if logs:
-            log_df = pd.DataFrame(logs)
-            log_df.to_sql("logs", conn, if_exists="append", index=False)
-
-    return {
-        "transacciones": int(new_transactions.shape[0]) if not new_transactions.empty else 0,
-        "documentos": int(documentos_df.shape[0]) if not documentos_df.empty else 0,
-    }
-
-
 def load_transactions_db(db_path: str) -> pd.DataFrame:
     if not os.path.exists(db_path):
         return pd.DataFrame()
@@ -398,68 +342,91 @@ def load_transactions_db(db_path: str) -> pd.DataFrame:
         return pd.read_sql("SELECT * FROM transacciones", conn)
 
 
-def hash_uploaded_file(file) -> str:
-    return hashlib.sha256(file.getbuffer().tobytes()).hexdigest()
+def build_monthly_summary(transactions: pd.DataFrame) -> pd.DataFrame:
+    if transactions.empty:
+        return pd.DataFrame()
+    df = transactions.copy()
+    df["fecha"] = pd.to_datetime(df["fecha"], errors="coerce")
+    df = df.dropna(subset=["fecha"])
+    if df.empty:
+        return pd.DataFrame()
+    df["mes"] = df["fecha"].dt.to_period("M").astype(str)
+    df["monto_base"] = pd.to_numeric(df.get("monto_base", df.get("monto", 0)), errors="coerce").fillna(0.0)
+    ingresos = df[df["monto_base"] > 0].groupby("mes")["monto_base"].sum()
+    egresos = df[df["monto_base"] < 0].groupby("mes")["monto_base"].sum()
+    resumen = pd.DataFrame({
+        "mes": sorted(df["mes"].unique()),
+    })
+    resumen["ingresos"] = resumen["mes"].map(ingresos).fillna(0.0)
+    resumen["egresos"] = resumen["mes"].map(egresos).fillna(0.0)
+    resumen["neto"] = resumen["ingresos"] + resumen["egresos"]
+    return resumen
 
 
-def ingest_uploaded_files(
+
+
+def ensure_upload_dir(base_dir: str = UPLOADS_DIR) -> str:
+    os.makedirs(base_dir, exist_ok=True)
+    return base_dir
+
+
+def persist_uploaded_files(
     uploaded_files: list,
-    db_path: str,
+    job_dir: Path,
+) -> list[Path]:
+    job_dir.mkdir(parents=True, exist_ok=True)
+    seen_names: set[str] = set()
+    saved_paths: list[Path] = []
+    for file in uploaded_files:
+        original = Path(file.name)
+        suffix = original.suffix.lower()
+        if suffix not in ALLOWED_EXTENSIONS:
+            continue
+        candidate = original.name
+        index = 1
+        while candidate in seen_names:
+            candidate = f"{original.stem}_{index}{original.suffix}"
+            index += 1
+        seen_names.add(candidate)
+        dest = job_dir / candidate
+        dest.write_bytes(file.getbuffer())
+        saved_paths.append(dest)
+    return saved_paths
+
+
+def run_processing_job(
+    job_dir: Path,
+    output_name: str,
     gemini_api_key: str,
     gemini_model: str,
     use_ai_ocr: bool,
     ocr_mode: str,
     use_ai_validation: bool,
     use_ai_extraction: bool,
-    drive_enabled: bool,
-    drive_config: DriveConfig,
-    drive_status_placeholder,
-) -> tuple[int, int]:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_path = Path(tmpdir)
-        for file in uploaded_files:
-            dest = tmp_path / file.name
-            dest.write_bytes(file.getbuffer())
-
-        output_path = tmp_path / "EstadoFinanciero.xlsx"
-        transactions, metas, duplicated_docs, logs = process_folder(
-            str(tmp_path),
-            str(output_path),
-            ai_provider="gemini",
-            gemini_api_key=gemini_api_key or None,
-            gemini_model=gemini_model,
-            use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
-            ocr_mode=ocr_mode,
-            use_ai_validation=use_ai_validation,
-            use_ai_extraction=use_ai_extraction,
-        )
-
-        counts = append_sqlite_history(
-            db_path,
-            transactions,
-            metas,
-            duplicated_docs,
-            logs,
-        )
-
-        if drive_enabled and os.path.exists(db_path) and st.session_state.get("drive_ready"):
-            service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
-            if error:
-                drive_status_placeholder.warning(f"No se pudo conectar a Drive: {error}")
-            else:
-                ok, upload_error = upload_file(
-                    service,
-                    resolved_folder_id,
-                    drive_config.db_name,
-                    db_path,
-                    shared_drive_id=drive_config.shared_drive_id,
-                )
-                if ok:
-                    drive_status_placeholder.success("BD actualizada en Google Drive.")
-                elif upload_error:
-                    drive_status_placeholder.warning(upload_error)
-
-    return counts["transacciones"], counts["documentos"]
+    local_db_path: str,
+) -> dict[str, Any]:
+    output_path = job_dir / output_name
+    transactions, metas, duplicated_docs, logs = process_folder(
+        str(job_dir),
+        str(output_path),
+        ai_provider="gemini",
+        gemini_api_key=gemini_api_key or None,
+        gemini_model=gemini_model,
+        use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+        ocr_mode=ocr_mode,
+        use_ai_validation=use_ai_validation,
+        use_ai_extraction=use_ai_extraction,
+    )
+    outputs = build_outputs(transactions, metas)
+    if local_db_path:
+        create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
+    summary_path = output_path.with_name(f"{output_path.stem}_Resumen.txt")
+    return {
+        "output_path": str(output_path),
+        "summary_path": str(summary_path),
+        "transactions_count": int(transactions.shape[0]) if not transactions.empty else 0,
+        "documents_count": len(metas),
+    }
 
 
 def apply_theme() -> None:
@@ -637,8 +604,6 @@ apply_theme()
 
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
-if "processed_hashes" not in st.session_state:
-    st.session_state["processed_hashes"] = set()
 
 if not st.session_state["authenticated"]:
     render_login()
@@ -673,11 +638,6 @@ with st.sidebar:
         render_connections_dialog()
     st.caption("Configura Gemini y Google Drive desde el pop up.")
     st.divider()
-    menu_option = st.radio(
-        "Menú",
-        options=["Carga", "Transacciones"],
-        index=0,
-    )
     st.markdown(
         """
         <div class="sidebar-card">
@@ -754,6 +714,14 @@ sync_drive_db(
     drive_status_placeholder=drive_status_placeholder,
 )
 
+menu_option = st.radio(
+    "Menú principal",
+    options=["Carga", "Transacciones", "Estado mensual"],
+    index=0,
+    horizontal=True,
+    label_visibility="collapsed",
+)
+
 if menu_option == "Carga":
     st.markdown("## Flujo de trabajo inteligente")
     flow_col1, flow_col2, flow_col3 = st.columns(3)
@@ -801,181 +769,168 @@ if menu_option == "Carga":
         unsafe_allow_html=True,
     )
 
-st.markdown("## Opciones de IA")
-st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
-ai_col1, ai_col2, ai_col3, ai_col4 = st.columns(4)
-with ai_col1:
-    use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
-with ai_col2:
-    ocr_mode_label = st.selectbox(
-        "Modo OCR IA",
-        options=["Auto (solo si falta texto)", "Forzar OCR IA"],
-        index=0,
-    )
-with ai_col3:
-    use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
-with ai_col4:
-    use_ai_extraction = st.toggle(
-        "Extraer transacciones con IA",
-        value=True,
-    )
-
-st.markdown("## Centro de carga")
-upload_col, config_col = st.columns([2, 1])
-with upload_col:
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    st.markdown("<div class=\"panel-title\">Sube tus documentos</div>", unsafe_allow_html=True)
-    st.caption("Asegúrate de incluir extractos bancarios y reportes de tarjetas.")
-    uploaded_files = st.file_uploader(
-        "Documentos PDF/CSV/XLSX",
-        type=["pdf", "csv", "xls", "xlsx"],
-        accept_multiple_files=True,
-    )
-    st.markdown("</div>", unsafe_allow_html=True)
-
-with config_col:
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    st.markdown("<div class=\"panel-title\">Configuración de salida</div>", unsafe_allow_html=True)
-    output_name = st.text_input(
-        "Nombre del archivo de salida",
-        value="EstadoFinanciero.xlsx",
-    )
-    st.caption("Usa un nombre descriptivo para compartirlo fácilmente.")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-if uploaded_files:
-    st.markdown("### Archivos listos para procesar")
-    st.caption("Revisa los documentos antes de lanzar el procesamiento.")
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    for file in uploaded_files:
-        st.write(f"✅ {file.name}")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-st.markdown("## Generación del estado financiero")
-st.caption("Inicia el procesamiento cuando la lista de archivos esté completa.")
-if st.button("Generar estado financiero", type="primary"):
-    if not uploaded_files:
-        st.warning("Sube al menos un documento para continuar.")
-    else:
-        sanitized_name = output_name.strip() or "EstadoFinanciero.xlsx"
-        if not sanitized_name.lower().endswith(".xlsx"):
-            sanitized_name = f"{sanitized_name}.xlsx"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            seen_names = set()
-            for file in uploaded_files:
-                original = Path(file.name)
-                suffix = original.suffix.lower()
-                if suffix not in ALLOWED_EXTENSIONS:
-                    continue
-                candidate = original.name
-                index = 1
-                while candidate in seen_names:
-                    candidate = f"{original.stem}_{index}{original.suffix}"
-                    index += 1
-                seen_names.add(candidate)
-                dest = tmp_path / candidate
-                dest.write_bytes(file.getbuffer())
-
-            output_path = tmp_path / sanitized_name
-            with st.spinner("Procesando documentos..."):
-                try:
-                    transactions, metas, duplicated_docs, logs = process_folder(
-                        str(tmp_path),
-                        str(output_path),
-                        ai_provider="gemini",
-                        gemini_api_key=gemini_api_key or None,
-                        gemini_model=gemini_model,
-                        use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
-                        ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
-                        use_ai_validation=use_ai_validation,
-                        use_ai_extraction=use_ai_extraction,
-                    )
-                except Exception as exc:
-                    st.error(f"No se pudo generar el archivo: {exc}")
-                else:
-                    outputs = build_outputs(transactions, metas)
-                    excel_bytes = output_path.read_bytes()
-                    summary_path = output_path.with_name(f"{output_path.stem}_Resumen.txt")
-                    summary_text = summary_path.read_text(encoding="utf-8")
-
-                    if drive_enabled and st.session_state.get("drive_ready"):
-                        create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
-                        service, error, resolved_folder_id = get_drive_service_and_folder(
-                            drive_config
-                        )
-                        if error:
-                            st.warning(f"No se pudo conectar a Drive: {error}")
-                        else:
-                            ok, upload_error = upload_file(
-                                service,
-                                resolved_folder_id,
-                                drive_config.db_name,
-                                local_db_path,
-                                shared_drive_id=drive_config.shared_drive_id,
-                            )
-                            if ok:
-                                st.success("BD guardada en Google Drive.")
-                            elif upload_error:
-                                st.warning(upload_error)
-
-                    st.success("Estado financiero generado.")
-                    st.download_button(
-                        "Descargar Excel",
-                        data=excel_bytes,
-                        file_name=output_path.name,
-                        mime=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-                    )
-                    st.download_button(
-                        "Descargar resumen",
-                        data=summary_text,
-                        file_name=summary_path.name,
-                        mime="text/plain",
-                    )
-                    if drive_enabled and os.path.exists(local_db_path):
-                        st.download_button(
-                            "Descargar BD (SQLite)",
-                            data=Path(local_db_path).read_bytes(),
-                            file_name=drive_config.db_name,
-                            mime="application/octet-stream",
-                        )
-
-if uploaded_files:
-    st.markdown("### Archivos listos para procesar")
-    st.caption("Los archivos se leen automáticamente y se cargan a la BD.")
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    current_hashes = {hash_uploaded_file(file): file for file in uploaded_files}
-    for file in uploaded_files:
-        st.write(f"✅ {file.name}")
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    processed_hashes = st.session_state.get("processed_hashes", set())
-    new_hashes = [digest for digest in current_hashes if digest not in processed_hashes]
-    if new_hashes:
-        new_files = [current_hashes[digest] for digest in new_hashes]
-        with st.spinner("Procesando nuevos archivos y cargando en la BD..."):
-            nuevos, documentos = ingest_uploaded_files(
-                new_files,
-                local_db_path,
-                gemini_api_key,
-                gemini_model,
-                use_ai_ocr,
-                "force" if "Forzar" in ocr_mode_label else "auto",
-                use_ai_validation,
-                use_ai_extraction,
-                drive_enabled,
-                drive_config,
-                drive_status_placeholder,
-            )
-        st.session_state["processed_hashes"] = processed_hashes.union(new_hashes)
-        st.success(
-            "Archivos procesados. "
-            f"Nuevas transacciones: {nuevos} · Documentos registrados: {documentos}."
+    st.markdown("## Opciones de IA")
+    st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
+    ai_col1, ai_col2, ai_col3, ai_col4 = st.columns(4)
+    with ai_col1:
+        use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
+    with ai_col2:
+        ocr_mode_label = st.selectbox(
+            "Modo OCR IA",
+            options=["Auto (solo si falta texto)", "Forzar OCR IA"],
+            index=0,
+        )
+    with ai_col3:
+        use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
+    with ai_col4:
+        use_ai_extraction = st.toggle(
+            "Extraer transacciones con IA",
+            value=True,
         )
 
-st.caption(
-    "Consejo: incluye PDFs y tablas exportadas del banco para mayor precisión y categorización."
-)
+    st.markdown("## Centro de carga")
+    upload_col, config_col = st.columns([2, 1])
+    with upload_col:
+        st.markdown('<div class="panel">', unsafe_allow_html=True)
+        st.markdown("<div class=\"panel-title\">Sube tus documentos</div>", unsafe_allow_html=True)
+        st.caption("Asegúrate de incluir extractos bancarios y reportes de tarjetas.")
+        uploaded_files = st.file_uploader(
+            "Documentos PDF/CSV/XLSX",
+            type=["pdf", "csv", "xls", "xlsx"],
+            accept_multiple_files=True,
+        )
+        st.markdown("</div>", unsafe_allow_html=True)
+
+    with config_col:
+        st.markdown('<div class="panel">', unsafe_allow_html=True)
+        st.markdown("<div class=\"panel-title\">Configuración de salida</div>", unsafe_allow_html=True)
+        output_name = st.text_input(
+            "Nombre del archivo de salida",
+            value="EstadoFinanciero.xlsx",
+        )
+        st.caption("Usa un nombre descriptivo para compartirlo fácilmente.")
+        st.markdown("</div>", unsafe_allow_html=True)
+
+    if uploaded_files:
+        st.markdown("### Archivos listos para procesar")
+        st.caption("Revisa los documentos antes de lanzar el procesamiento.")
+        st.markdown('<div class="panel">', unsafe_allow_html=True)
+        for file in uploaded_files:
+            st.write(f"✅ {file.name}")
+        st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown("## Generación del estado financiero")
+    st.caption("Inicia el procesamiento cuando la lista de archivos esté completa.")
+
+    processing_future: Future | None = st.session_state.get("processing_future")
+    processing_result = st.session_state.get("processing_result")
+    processing_error = st.session_state.get("processing_error")
+
+    if processing_future and processing_future.done() and not processing_result and not processing_error:
+        try:
+            processing_result = processing_future.result()
+            st.session_state["processing_result"] = processing_result
+        except Exception as exc:
+            st.session_state["processing_error"] = str(exc)
+        finally:
+            st.session_state.pop("processing_future", None)
+
+    if st.button("Procesar en segundo plano", type="primary"):
+        if not uploaded_files:
+            st.warning("Sube al menos un documento para continuar.")
+        elif processing_future and not processing_future.done():
+            st.warning("Ya hay un procesamiento en curso.")
+        else:
+            sanitized_name = output_name.strip() or "EstadoFinanciero.xlsx"
+            if not sanitized_name.lower().endswith(".xlsx"):
+                sanitized_name = f"{sanitized_name}.xlsx"
+            job_root = Path(ensure_upload_dir())
+            job_dir = job_root / datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+            saved_paths = persist_uploaded_files(uploaded_files, job_dir)
+            if not saved_paths:
+                st.warning("No se encontraron archivos válidos para procesar.")
+            else:
+                future = EXECUTOR.submit(
+                    run_processing_job,
+                    job_dir,
+                    sanitized_name,
+                    gemini_api_key,
+                    gemini_model,
+                    use_ai_ocr,
+                    "force" if "Forzar" in ocr_mode_label else "auto",
+                    use_ai_validation,
+                    use_ai_extraction,
+                    local_db_path,
+                )
+                st.session_state["processing_future"] = future
+                st.session_state.pop("processing_result", None)
+                st.session_state.pop("processing_error", None)
+                st.session_state.pop("drive_upload_done", None)
+                st.info(
+                    f"Procesamiento en segundo plano iniciado. Archivos: {len(saved_paths)}."
+                )
+
+    processing_future = st.session_state.get("processing_future")
+    processing_result = st.session_state.get("processing_result")
+    processing_error = st.session_state.get("processing_error")
+
+    if processing_future and not processing_future.done():
+        st.info("Procesamiento en curso. Puedes navegar a otras secciones mientras termina.")
+
+    if processing_error:
+        st.error(f"No se pudo generar el archivo: {processing_error}")
+
+    if processing_result:
+        output_path = Path(processing_result["output_path"])
+        summary_path = Path(processing_result["summary_path"])
+        st.success(
+            "Estado financiero generado en segundo plano. "
+            f"Transacciones: {processing_result['transactions_count']} · "
+            f"Documentos: {processing_result['documents_count']}."
+        )
+        if drive_enabled and st.session_state.get("drive_ready"):
+            upload_flag = st.session_state.get("drive_upload_done")
+            if not upload_flag and os.path.exists(local_db_path):
+                service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+                if error:
+                    st.warning(f"No se pudo conectar a Drive: {error}")
+                else:
+                    ok, upload_error = upload_file(
+                        service,
+                        resolved_folder_id,
+                        drive_config.db_name,
+                        local_db_path,
+                        shared_drive_id=drive_config.shared_drive_id,
+                    )
+                    if ok:
+                        st.session_state["drive_upload_done"] = True
+                        st.success("BD guardada en Google Drive.")
+                    elif upload_error:
+                        st.warning(upload_error)
+        st.download_button(
+            "Descargar Excel",
+            data=output_path.read_bytes(),
+            file_name=output_path.name,
+            mime=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        )
+        if summary_path.exists():
+            st.download_button(
+                "Descargar resumen",
+                data=summary_path.read_text(encoding="utf-8"),
+                file_name=summary_path.name,
+                mime="text/plain",
+            )
+        if drive_enabled and os.path.exists(local_db_path):
+            st.download_button(
+                "Descargar BD (SQLite)",
+                data=Path(local_db_path).read_bytes(),
+                file_name=drive_config.db_name,
+                mime="application/octet-stream",
+            )
+
+    st.caption(
+        "Consejo: incluye PDFs y tablas exportadas del banco para mayor precisión y categorización."
+    )
 
 if menu_option == "Transacciones":
     st.markdown("## Pantalla de transacciones")
@@ -1015,3 +970,50 @@ if menu_option == "Transacciones":
         total = filtered["monto_base"].sum() if "monto_base" in filtered.columns else 0
         st.metric("Total filtrado", f"{total:,.2f}")
         st.dataframe(filtered, use_container_width=True)
+
+if menu_option == "Estado mensual":
+    st.markdown("## Estado financiero mensual")
+    st.caption("Explora el resumen del flujo financiero por mes.")
+    transactions_db = load_transactions_db(local_db_path)
+    if transactions_db.empty:
+        st.info("Todavía no hay transacciones cargadas en la BD.")
+    else:
+        monthly_summary = build_monthly_summary(transactions_db)
+        if monthly_summary.empty:
+            st.info("No hay fechas válidas para construir el resumen mensual.")
+        else:
+            month_options = monthly_summary["mes"].tolist()
+            selected_month = st.selectbox(
+                "Selecciona un mes",
+                options=month_options,
+                index=len(month_options) - 1,
+            )
+            month_row = monthly_summary[monthly_summary["mes"] == selected_month].iloc[0]
+            metric_col1, metric_col2, metric_col3 = st.columns(3)
+            metric_col1.metric("Ingresos", f"{month_row['ingresos']:,.2f}")
+            metric_col2.metric("Egresos", f"{month_row['egresos']:,.2f}")
+            metric_col3.metric("Neto", f"{month_row['neto']:,.2f}")
+
+            st.markdown("### Resumen mensual")
+            st.dataframe(monthly_summary, use_container_width=True)
+
+            month_data = transactions_db.copy()
+            month_data["fecha"] = pd.to_datetime(month_data["fecha"], errors="coerce")
+            month_data = month_data.dropna(subset=["fecha"])
+            month_data["mes"] = month_data["fecha"].dt.to_period("M").astype(str)
+            month_data = month_data[month_data["mes"] == selected_month]
+            month_data["monto_base"] = pd.to_numeric(
+                month_data.get("monto_base", month_data.get("monto", 0)),
+                errors="coerce",
+            ).fillna(0.0)
+            if month_data.empty:
+                st.info("No hay movimientos para este mes.")
+            else:
+                by_category = (
+                    month_data.groupby("categoria", dropna=False)["monto_base"]
+                    .sum()
+                    .sort_values()
+                    .reset_index()
+                )
+                st.markdown("### Categorías del mes")
+                st.bar_chart(by_category.set_index("categoria"))
