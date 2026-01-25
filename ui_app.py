@@ -26,6 +26,7 @@ from estado_financiero import (
 )
 from google_drive_sync import (
     DriveConfig,
+    delete_file_in_folder,
     download_file,
     find_file_in_folder,
     get_drive_file_info,
@@ -431,6 +432,16 @@ def load_transactions_db(db_path: str) -> pd.DataFrame:
         if not table_exists(conn, "transacciones"):
             return pd.DataFrame()
         return pd.read_sql("SELECT * FROM transacciones", conn)
+
+
+def reset_local_db(db_path: str) -> tuple[bool, str]:
+    if not os.path.exists(db_path):
+        return False, "La BD local no existe."
+    try:
+        os.remove(db_path)
+    except OSError as exc:
+        return False, f"No se pudo eliminar la BD local: {exc}"
+    return True, "BD local eliminada."
 
 
 def reprocess_transactions_with_ai(
@@ -1509,6 +1520,46 @@ with tab_config:
                 )
         else:
             st.info("Activa Google Drive en secrets para sincronizar la base de datos.")
+
+        st.divider()
+        st.subheader("Restablecer base de datos")
+        st.caption("Elimina la BD local y opcionalmente la copia en Google Drive.")
+        confirmar_reset = st.checkbox(
+            "Confirmo que quiero borrar la base de datos.",
+            key="confirm_reset_db_ui",
+        )
+        borrar_drive = st.checkbox(
+            "Eliminar también la BD en Google Drive (recomendado si quieres empezar de cero).",
+            value=False,
+            disabled=not drive_enabled,
+            key="delete_drive_db_ui",
+        )
+        if st.button("Borrar BD", disabled=not confirmar_reset, key="delete_db_ui"):
+            ok, message = reset_local_db(local_db_path)
+            if ok:
+                st.success(message)
+                st.session_state.pop("drive_last_sync", None)
+                st.session_state.pop("drive_last_uploaded_mtime", None)
+                st.session_state.pop("drive_last_remote_modified", None)
+            else:
+                st.error(message)
+            if borrar_drive and drive_enabled:
+                service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+                if error:
+                    st.error(f"No se pudo conectar a Drive: {error}")
+                else:
+                    ok_drive, drive_message = delete_file_in_folder(
+                        service,
+                        resolved_folder_id,
+                        drive_config.db_name,
+                        shared_drive_id=drive_config.shared_drive_id,
+                    )
+                    if ok_drive:
+                        st.success(drive_message)
+                    else:
+                        st.error(drive_message)
+            elif drive_enabled:
+                st.info("La BD podría restaurarse desde Drive si vuelves a sincronizar.")
 
     with tab_ai:
         st.subheader("Diagnóstico de IA y lectura de PDFs")
