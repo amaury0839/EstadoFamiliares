@@ -96,6 +96,8 @@ def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[st
     metadata = {"name": config.folder_name, "mimeType": "application/vnd.google-apps.folder"}
     if shared_drive_id:
         metadata["parents"] = [shared_drive_id]
+    if config.shared_drive_id:
+        metadata["parents"] = [config.shared_drive_id]
     create_kwargs = {
         "body": metadata,
         "fields": "id",
@@ -141,6 +143,10 @@ def find_file_in_folder(
     service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
 ) -> Optional[str]:
     resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
+def find_file_in_folder(
+    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
+) -> Optional[str]:
+    resolved_drive_id = shared_drive_id or _infer_shared_drive_id(service, folder_id)
     query = f"'{folder_id}' in parents and name='{filename}' and trashed=false"
     list_kwargs = {
         "q": query,
@@ -191,6 +197,7 @@ def upload_file(
     shared_drive_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
     resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
+    resolved_drive_id = shared_drive_id or _infer_shared_drive_id(service, folder_id)
     try:
         file_id = find_file_in_folder(service, folder_id, filename, resolved_drive_id)
     except HttpError as exc:
