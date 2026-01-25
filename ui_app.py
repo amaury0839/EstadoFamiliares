@@ -498,6 +498,20 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+st.markdown("## Opciones de IA")
+st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
+ai_col1, ai_col2, ai_col3 = st.columns(3)
+with ai_col1:
+    use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
+with ai_col2:
+    ocr_mode_label = st.selectbox(
+        "Modo OCR IA",
+        options=["Auto (solo si falta texto)", "Forzar OCR IA"],
+        index=0,
+    )
+with ai_col3:
+    use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
+
 st.markdown("## Centro de carga")
 upload_col, config_col = st.columns([2, 1])
 with upload_col:
@@ -561,8 +575,12 @@ if st.button("Generar estado financiero", type="primary"):
                     transactions, metas, duplicated_docs, logs = process_folder(
                         str(tmp_path),
                         str(output_path),
+                        ai_provider="gemini",
                         gemini_api_key=gemini_api_key or None,
                         gemini_model=gemini_model,
+                        use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                        ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                        use_ai_validation=use_ai_validation,
                     )
                 except Exception as exc:
                     st.error(f"No se pudo generar el archivo: {exc}")

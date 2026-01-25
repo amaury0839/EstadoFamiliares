@@ -6,14 +6,6 @@ from typing import Dict, List, Optional
 import pandas as pd
 import streamlit as st
 
-from estado_financiero import build_outputs, file_hash, generate_summary, process_folder
-from google_drive_sync import (
-    DriveConfig,
-    download_file,
-    find_file_in_folder,
-    get_drive_service,
-    resolve_folder_id,
-    upload_file,
 from estado_financiero import (
     build_outputs,
     file_hash,
@@ -21,6 +13,14 @@ from estado_financiero import (
     load_history,
     process_folder,
     save_history,
+)
+from google_drive_sync import (
+    DriveConfig,
+    download_file,
+    find_file_in_folder,
+    get_drive_service,
+    resolve_folder_id,
+    upload_file,
 )
 
 
@@ -135,9 +135,18 @@ with st.sidebar:
     model = st.text_input("Modelo OpenAI", value="gpt-4o-mini")
     st.divider()
     st.subheader("OCR con Gemini")
+    use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
+    ocr_mode_label = st.selectbox(
+        "Modo OCR IA",
+        options=["Auto (solo si falta texto)", "Forzar OCR IA"],
+        index=0,
+    )
     gemini_default = os.getenv("GEMINI_API_KEY", "")
     gemini_api_key = st.text_input("GEMINI_API_KEY", value=gemini_default, type="password")
     gemini_model = st.text_input("Modelo Gemini", value="gemini-1.5-flash")
+    st.divider()
+    st.subheader("Validación con IA")
+    use_ai_validation = st.toggle("Validar transacciones con IA", value=True)
     st.divider()
     st.header("Google Drive")
     drive_enabled = st.toggle(
@@ -276,10 +285,13 @@ if uploaded_files:
                 use_ai=use_ai,
                 ai_provider="gemini" if ai_provider == "Gemini" else "openai",
                 openai_model=model,
-                openai_api_key=api_key if use_ai else None,
+                openai_api_key=api_key or None,
                 gemini_api_key=gemini_api_key or None,
                 gemini_model=gemini_model,
                 progress_callback=progress_callback if mostrar_progreso_pdf else None,
+                use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+                ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                use_ai_validation=use_ai_validation,
             )
             progress_bar.progress(1.0)
             status.update(label="Procesamiento completado.", state="complete", expanded=False)
