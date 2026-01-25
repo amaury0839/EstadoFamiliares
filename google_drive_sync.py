@@ -70,6 +70,10 @@ def get_drive_service() -> Tuple[Optional[object], Optional[str]]:
 def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[str], Optional[str]]:
     if config.folder_id:
         return config.folder_id, None
+    if config.shared_drive_id:
+        inferred_drive_id = _infer_shared_drive_id(service, config.shared_drive_id)
+        if inferred_drive_id:
+            return config.shared_drive_id, None
     shared_drive_id = _normalize_shared_drive_id(service, config.shared_drive_id, None)
     query = (
         "mimeType='application/vnd.google-apps.folder' "
