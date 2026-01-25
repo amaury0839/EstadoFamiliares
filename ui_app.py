@@ -443,7 +443,6 @@ def render_connections_dialog() -> None:
         "Modelo Gemini",
         key="gemini_model",
         help="Ejemplos: gemini-1.5-flash, gemini-2.0-flash",
-        help="Ejemplo: gemini-1.5-flash",
     )
     if st.button("Probar conexión con Gemini", key="test_gemini_connection"):
         with st.spinner("Probando conexión..."):
@@ -748,18 +747,41 @@ if st.button("Generar estado financiero", type="primary"):
                         create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
                         service, error, resolved_folder_id = get_drive_service_and_folder(
                             drive_config
-    with config_col:
-        st.markdown('<div class="panel">', unsafe_allow_html=True)
-        st.markdown(
-            "<div class=\"panel-title\">Configuración de salida</div>",
-            unsafe_allow_html=True,
-        )
-        output_name = st.text_input(
-            "Nombre del archivo de salida",
-            value="EstadoFinanciero.xlsx",
-        )
-        st.caption("Usa un nombre descriptivo para compartirlo fácilmente.")
-        st.markdown("</div>", unsafe_allow_html=True)
+                        )
+                        if error:
+                            st.warning(f"No se pudo conectar a Drive: {error}")
+                        else:
+                            ok, upload_error = upload_file(
+                                service,
+                                resolved_folder_id,
+                                drive_config.db_name,
+                                local_db_path,
+                            )
+                            if ok:
+                                st.success("BD guardada en Google Drive.")
+                            elif upload_error:
+                                st.warning(upload_error)
+
+                    st.success("Estado financiero generado.")
+                    st.download_button(
+                        "Descargar Excel",
+                        data=excel_bytes,
+                        file_name=output_path.name,
+                        mime=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                    )
+                    st.download_button(
+                        "Descargar resumen",
+                        data=summary_text,
+                        file_name=summary_path.name,
+                        mime="text/plain",
+                    )
+                    if drive_enabled and os.path.exists(local_db_path):
+                        st.download_button(
+                            "Descargar BD (SQLite)",
+                            data=Path(local_db_path).read_bytes(),
+                            file_name=drive_config.db_name,
+                            mime="application/octet-stream",
+                        )
 
     if uploaded_files:
         st.markdown("### Archivos listos para procesar")
