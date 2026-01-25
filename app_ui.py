@@ -12,7 +12,6 @@ import streamlit as st
 from estado_financiero import (
     HISTORY_DIR,
     build_outputs,
-    file_hash,
     generate_summary,
     load_history,
     prepare_history_transactions,
@@ -53,11 +52,7 @@ def render_login() -> None:
 def hash_uploaded_files(uploaded_files: List) -> Dict[str, List[str]]:
     hashes: Dict[str, List[str]] = {}
     for uploaded in uploaded_files:
-        data = uploaded.getbuffer().tobytes()
-        temp_path = os.path.join(tempfile.gettempdir(), uploaded.name)
-        with open(temp_path, "wb") as handle:
-            handle.write(data)
-        digest = file_hash(temp_path)
+        digest = hashlib.sha256(uploaded.getbuffer().tobytes()).hexdigest()
         hashes.setdefault(digest, []).append(uploaded.name)
     return hashes
 
@@ -96,6 +91,8 @@ def create_sqlite_db(
     documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
     if documentos_df.empty:
         documentos_df = pd.DataFrame(columns=document_columns)
+    else:
+        documentos_df = documentos_df.drop_duplicates(subset=["hash"])
     dup_df = pd.DataFrame(duplicated_docs)
     if dup_df.empty:
         dup_df = pd.DataFrame(columns=["documento", "duplicado_de"])
@@ -250,7 +247,9 @@ def append_sqlite_history(
             if table_exists(conn, "documentos"):
                 existing_docs = pd.read_sql("SELECT * FROM documentos", conn)
                 documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
-                documentos_df = documentos_df.drop_duplicates(subset=["hash", "path"])
+                documentos_df = documentos_df.drop_duplicates(subset=["hash"])
+            else:
+                documentos_df = documentos_df.drop_duplicates(subset=["hash"])
             documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
 
         if duplicated_docs:
