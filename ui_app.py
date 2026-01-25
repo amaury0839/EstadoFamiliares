@@ -160,6 +160,20 @@ def build_drive_config() -> DriveConfig:
     )
 
 
+def sanitize_for_sqlite(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    df = df.copy()
+    object_columns = df.select_dtypes(include=["object"]).columns
+    for column in object_columns:
+        df[column] = df[column].map(
+            lambda value: json.dumps(value, ensure_ascii=False)
+            if isinstance(value, (list, dict, tuple, set))
+            else value
+        )
+    return df
+
+
 def create_sqlite_db(
     db_path: str,
     outputs: dict[str, pd.DataFrame],
@@ -191,18 +205,28 @@ def create_sqlite_db(
     if log_df.empty:
         log_df = pd.DataFrame(columns=["archivo", "error"])
     with sqlite3.connect(db_path) as conn:
-        outputs["Transacciones"].to_sql("transacciones", conn, if_exists="replace", index=False)
-        outputs["PnL_Mensual"].to_sql("pnl_mensual", conn, if_exists="replace", index=False)
-        outputs["Cashflow_Mensual"].to_sql(
+        sanitize_for_sqlite(outputs["Transacciones"]).to_sql(
+            "transacciones", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(outputs["PnL_Mensual"]).to_sql(
+            "pnl_mensual", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(outputs["Cashflow_Mensual"]).to_sql(
             "cashflow_mensual", conn, if_exists="replace", index=False
         )
-        outputs["Balance_Mensual"].to_sql("balance_mensual", conn, if_exists="replace", index=False)
-        outputs["PendientesRevision"].to_sql(
+        sanitize_for_sqlite(outputs["Balance_Mensual"]).to_sql(
+            "balance_mensual", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(outputs["PendientesRevision"]).to_sql(
             "pendientes_revision", conn, if_exists="replace", index=False
         )
-        documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
-        dup_df.to_sql("documentos_duplicados", conn, if_exists="replace", index=False)
-        log_df.to_sql("logs", conn, if_exists="replace", index=False)
+        sanitize_for_sqlite(documentos_df).to_sql(
+            "documentos", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(dup_df).to_sql(
+            "documentos_duplicados", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(log_df).to_sql("logs", conn, if_exists="replace", index=False)
 
 
 def get_drive_service_and_folder(config: DriveConfig) -> tuple[object | None, str | None, str]:
@@ -253,7 +277,7 @@ def append_sqlite_history(
             ]
 
         if not new_transactions.empty:
-            new_transactions.to_sql(
+            sanitize_for_sqlite(new_transactions).to_sql(
                 "transacciones",
                 conn,
                 if_exists="append" if existing_ids else "replace",
