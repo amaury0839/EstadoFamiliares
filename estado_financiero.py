@@ -983,6 +983,77 @@ def fill_zero_amounts_with_ai(
     return extracted, fill_logs
 
 
+def refine_descriptions_with_ai(
+    extracted: pd.DataFrame,
+    ai_transactions: List[Dict[str, object]],
+    max_updates: int = 200,
+    source_path: str = "",
+) -> Tuple[pd.DataFrame, List[Dict[str, str]]]:
+    if extracted.empty or not ai_transactions:
+        return extracted, []
+    if "descripcion" not in extracted.columns or "fecha" not in extracted.columns:
+        return extracted, []
+
+    extracted = extracted.copy()
+
+    def normalize_key(date_val: str, amount: float) -> Tuple[str, float]:
+        normalized_date = normalize_date(date_val) or str(date_val)
+        return normalized_date, round(float(amount), 2)
+
+    ai_map: Dict[Tuple[str, float], Tuple[str, float]] = {}
+    for tx in ai_transactions:
+        date_val = tx.get("fecha")
+        desc = str(tx.get("descripcion") or "").strip()
+        amount = tx.get("monto")
+        confidence = float(tx.get("confianza") or 0.6)
+        if not date_val or not desc or amount is None:
+            continue
+        key = normalize_key(date_val, float(amount))
+        if key not in ai_map or confidence > ai_map[key][1]:
+            ai_map[key] = (desc, confidence)
+
+    if not ai_map:
+        return extracted, []
+
+    if "descripcion_original" not in extracted.columns:
+        extracted["descripcion_original"] = ""
+
+    logs = []
+    updates = 0
+    for idx, row in extracted.iterrows():
+        try:
+            key = normalize_key(row.get("fecha"), row.get("monto"))
+        except (TypeError, ValueError):
+            continue
+        ai_match = ai_map.get(key)
+        if not ai_match:
+            continue
+        ai_desc, ai_conf = ai_match
+        current_desc = str(row.get("descripcion") or "").strip()
+        if not current_desc:
+            continue
+        if ai_desc.strip() == current_desc:
+            continue
+        extracted.at[idx, "descripcion_original"] = current_desc
+        extracted.at[idx, "descripcion"] = ai_desc.strip()
+        updates += 1
+        if len(logs) < 5:
+            logs.append(
+                {
+                    "archivo": source_path,
+                    "error": (
+                        "Descripción ajustada por IA: "
+                        f"{row.get('fecha')} | {current_desc} -> {ai_desc} "
+                        f"(confianza {ai_conf:.2f})"
+                    ),
+                }
+            )
+        if updates >= max_updates:
+            break
+
+    return extracted, logs
+
+
 def ai_categorize_transaction(
     description: str,
     amount: float,
@@ -1344,6 +1415,7 @@ def process_folder(
     ocr_mode: str = "auto",
     use_ai_validation: bool = False,
     use_ai_extraction: bool = False,
+    use_ai_postprocess: bool = False,
 ) -> Tuple[pd.DataFrame, List[DocumentMeta], List[Dict[str, str]], List[Dict[str, str]]]:
     metas = []
     logs = []
@@ -1427,6 +1499,19 @@ def process_folder(
                         {
                             "archivo": path,
                             "error": entry.get("error", "Validación IA incompleta."),
+                        }
+                    )
+            if use_ai_postprocess and text and not df.empty and ai_transactions:
+                df, refine_logs = refine_descriptions_with_ai(
+                    df,
+                    ai_transactions,
+                    source_path=path,
+                )
+                for entry in refine_logs:
+                    logs.append(
+                        {
+                            "archivo": path,
+                            "error": entry.get("error", "Descripción ajustada con IA."),
                         }
                     )
             if not df.empty:
@@ -1643,6 +1728,11 @@ def main() -> None:
         help="Usar IA para extraer transacciones cuando no se detecten tablas.",
     )
     parser.add_argument(
+        "--use-ai-postprocess",
+        action="store_true",
+        help="Reprocesar descripciones con IA antes de guardar resultados.",
+    )
+    parser.add_argument(
         "--save-history",
         action="store_true",
         help="Guardar transacciones y documentos procesados en el histórico local.",
@@ -1664,6 +1754,7 @@ def main() -> None:
         ocr_mode=args.ocr_mode,
         use_ai_validation=args.use_ai_validation,
         use_ai_extraction=args.use_ai_extraction,
+        use_ai_postprocess=args.use_ai_postprocess,
     )
     if args.save_history:
         save_history(transactions, metas)
