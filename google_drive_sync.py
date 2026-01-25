@@ -156,7 +156,10 @@ def upload_file(
     mime_type: str = "application/x-sqlite3",
     shared_drive_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
-    file_id = find_file_in_folder(service, folder_id, filename, shared_drive_id)
+    try:
+        file_id = find_file_in_folder(service, folder_id, filename, shared_drive_id)
+    except HttpError as exc:
+        return False, f"Error al buscar el archivo en Google Drive: {exc}"
     media = MediaFileUpload(local_path, mimetype=mime_type, resumable=False)
     try:
         if file_id:
