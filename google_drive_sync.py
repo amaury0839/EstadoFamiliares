@@ -157,6 +157,38 @@ def _resolve_drive_context(
     folder_id: Optional[str],
     shared_drive_id: Optional[str],
 ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    inferred_from_folder = _infer_shared_drive_id(service, folder_id) if folder_id else None
+
+    shared_drive_as_drive_id = None
+    shared_drive_as_folder_id = None
+    if shared_drive_id:
+        inferred_from_shared = _infer_shared_drive_id(service, shared_drive_id)
+        if inferred_from_shared:
+            shared_drive_as_folder_id = shared_drive_id
+            shared_drive_as_drive_id = inferred_from_shared
+        else:
+            shared_drive_as_drive_id = shared_drive_id
+
+    if folder_id:
+        if shared_drive_as_drive_id and inferred_from_folder:
+            if shared_drive_as_drive_id != inferred_from_folder:
+                return (
+                    None,
+                    None,
+                    "GOOGLE_DRIVE_FOLDER_ID no pertenece a la unidad compartida indicada.",
+                )
+        if shared_drive_as_drive_id and not inferred_from_folder:
+            return (
+                None,
+                None,
+                "No se pudo validar GOOGLE_DRIVE_FOLDER_ID dentro de la unidad compartida.",
+            )
+        return folder_id, inferred_from_folder or shared_drive_as_drive_id, None
+
+    if shared_drive_as_folder_id:
+        return shared_drive_as_folder_id, shared_drive_as_drive_id, None
+
+    return None, shared_drive_as_drive_id, None
     inferred_from_folder = None
     if folder_id:
         inferred_from_folder = _infer_shared_drive_id(service, folder_id)
@@ -190,6 +222,9 @@ def _resolve_drive_context(
 def find_file_in_folder(
     service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
 ) -> Optional[str]:
+    _, resolved_drive_id, error = _resolve_drive_context(service, folder_id, shared_drive_id)
+    if error:
+        return None
     _, resolved_drive_id, _ = _resolve_drive_context(service, folder_id, shared_drive_id)
 def find_file_in_folder(
     service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
