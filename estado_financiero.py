@@ -1031,26 +1031,35 @@ def detect_internal_transfers(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_outputs(transactions: pd.DataFrame, metas: List[DocumentMeta]) -> Dict[str, pd.DataFrame]:
+    required_columns = {
+        "fecha": "",
+        "descripcion": "",
+        "monto": 0.0,
+        "moneda": "",
+        "tipo": "",
+        "categoria": None,
+        "subcategoria": "",
+        "confianza": 0.0,
+        "alternativas": None,
+        "validacion_ia": None,
+        "titular": None,
+        "cuenta": None,
+        "documento": None,
+        "es_duplicado": False,
+        "es_transferencia_interna": False,
+        "contraparte": None,
+        "monto_base": None,
+    }
     if transactions.empty:
-        transactions = pd.DataFrame(columns=[
-            "fecha",
-            "descripcion",
-            "monto",
-            "moneda",
-            "tipo",
-            "categoria",
-            "subcategoria",
-            "confianza",
-            "alternativas",
-            "validacion_ia",
-            "titular",
-            "cuenta",
-            "documento",
-            "es_duplicado",
-            "es_transferencia_interna",
-            "contraparte",
-            "monto_base",
-        ])
+        transactions = pd.DataFrame(columns=list(required_columns.keys()))
+    else:
+        for column, default_value in required_columns.items():
+            if column not in transactions.columns:
+                transactions[column] = default_value
+
+    if "monto_base" in transactions.columns and transactions["monto_base"].isna().all():
+        if "monto" in transactions.columns:
+            transactions["monto_base"] = transactions["monto"]
 
     transactions = transactions.copy()
     transactions["fecha"] = transactions["fecha"].astype(str)
