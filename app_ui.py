@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sqlite3
 import tempfile
@@ -6,7 +7,16 @@ from typing import Dict, List, Optional
 import pandas as pd
 import streamlit as st
 
-from estado_financiero import build_outputs, file_hash, generate_summary, process_folder
+from estado_financiero import (
+    HISTORY_DIR,
+    build_outputs,
+    file_hash,
+    generate_summary,
+    load_history,
+    prepare_history_transactions,
+    process_folder,
+    save_history,
+)
 from google_drive_sync import (
     DriveConfig,
     download_file,
@@ -14,13 +24,6 @@ from google_drive_sync import (
     get_drive_service,
     resolve_folder_id,
     upload_file,
-from estado_financiero import (
-    build_outputs,
-    file_hash,
-    generate_summary,
-    load_history,
-    process_folder,
-    save_history,
 )
 
 
@@ -99,6 +102,144 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[Optional[object],
     return service, None, folder_id or ""
 
 
+def get_local_db_path(drive_enabled: bool, drive_db_name: str) -> str:
+    if drive_enabled:
+        return os.path.join(tempfile.gettempdir(), drive_db_name)
+    os.makedirs(HISTORY_DIR, exist_ok=True)
+    return os.path.join(HISTORY_DIR, drive_db_name)
+
+
+def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    query = "SELECT name FROM sqlite_master WHERE type='table' AND name=?"
+    return conn.execute(query, (table_name,)).fetchone() is not None
+
+
+def append_sqlite_history(
+    db_path: str,
+    transactions: pd.DataFrame,
+    metas: List,
+    duplicated_docs: List[Dict[str, str]],
+    logs: List[Dict[str, str]],
+) -> Dict[str, int]:
+    history_transactions = prepare_history_transactions(transactions)
+    if history_transactions.empty and not metas:
+        return {"transacciones": 0, "documentos": 0}
+
+    with sqlite3.connect(db_path) as conn:
+        existing_ids: set[str] = set()
+        if table_exists(conn, "transacciones"):
+            existing_ids = set(pd.read_sql("SELECT id FROM transacciones", conn)["id"])
+        new_transactions = history_transactions
+        if existing_ids:
+            new_transactions = history_transactions[
+                ~history_transactions["id"].isin(existing_ids)
+            ]
+
+        if not new_transactions.empty:
+            new_transactions.to_sql(
+                "transacciones",
+                conn,
+                if_exists="append" if existing_ids else "replace",
+                index=False,
+            )
+
+        documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
+        if not documentos_df.empty:
+            if table_exists(conn, "documentos"):
+                existing_docs = pd.read_sql("SELECT * FROM documentos", conn)
+                documentos_df = pd.concat([existing_docs, documentos_df], ignore_index=True)
+                documentos_df = documentos_df.drop_duplicates(subset=["hash", "path"])
+            documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
+
+        if duplicated_docs:
+            dup_df = pd.DataFrame(duplicated_docs)
+            dup_df.to_sql("documentos_duplicados", conn, if_exists="append", index=False)
+
+        if logs:
+            log_df = pd.DataFrame(logs)
+            log_df.to_sql("logs", conn, if_exists="append", index=False)
+
+    return {
+        "transacciones": int(new_transactions.shape[0]) if not new_transactions.empty else 0,
+        "documentos": int(documentos_df.shape[0]) if not documentos_df.empty else 0,
+    }
+
+
+def load_transactions_db(db_path: str) -> pd.DataFrame:
+    if not os.path.exists(db_path):
+        return pd.DataFrame()
+    with sqlite3.connect(db_path) as conn:
+        if not table_exists(conn, "transacciones"):
+            return pd.DataFrame()
+        return pd.read_sql("SELECT * FROM transacciones", conn)
+
+
+def hash_uploaded_file(file) -> str:
+    return hashlib.sha256(file.getbuffer().tobytes()).hexdigest()
+
+
+def ingest_uploaded_files(
+    uploaded_files: List,
+    db_path: str,
+    use_ai: bool,
+    ai_provider: str,
+    openai_model: str,
+    openai_api_key: Optional[str],
+    gemini_api_key: Optional[str],
+    gemini_model: str,
+    drive_enabled: bool,
+    drive_config: DriveConfig,
+    drive_status_placeholder,
+    guardar_historico: bool,
+) -> Dict[str, int]:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        for uploaded in uploaded_files:
+            target_path = os.path.join(temp_dir, uploaded.name)
+            with open(target_path, "wb") as handle:
+                handle.write(uploaded.getbuffer())
+
+        output_path = os.path.join(temp_dir, "EstadoFinanciero.xlsx")
+        transactions, metas, duplicated_docs, logs = process_folder(
+            temp_dir,
+            output_path,
+            use_ai=use_ai,
+            ai_provider=ai_provider,
+            openai_model=openai_model,
+            openai_api_key=openai_api_key,
+            gemini_api_key=gemini_api_key,
+            gemini_model=gemini_model,
+        )
+
+        counts = append_sqlite_history(
+            db_path,
+            transactions,
+            metas,
+            duplicated_docs,
+            logs,
+        )
+
+        if guardar_historico:
+            save_history(transactions, metas)
+
+        if drive_enabled and os.path.exists(db_path) and st.session_state.get("drive_ready"):
+            service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+            if error:
+                drive_status_placeholder.warning(f"No se pudo conectar a Drive: {error}")
+            else:
+                ok, upload_error = upload_file(
+                    service,
+                    resolved_folder_id,
+                    drive_config.db_name,
+                    db_path,
+                )
+                if ok:
+                    drive_status_placeholder.success("BD actualizada en Google Drive.")
+                elif upload_error:
+                    drive_status_placeholder.warning(upload_error)
+
+    return counts
+
+
 st.set_page_config(
     page_title="App de control financiero - Finanzas Angeles Delgado",
     layout="wide",
@@ -106,6 +247,8 @@ st.set_page_config(
 
 if "authenticated" not in st.session_state:
     st.session_state["authenticated"] = False
+if "processed_hashes" not in st.session_state:
+    st.session_state["processed_hashes"] = set()
 
 if not st.session_state["authenticated"]:
     with st.sidebar:
@@ -127,6 +270,11 @@ st.markdown(
 st.write("Carga archivos PDF/CSV/XLSX para generar el consolidado y detectar duplicados.")
 
 with st.sidebar:
+    menu_option = st.radio(
+        "Menú",
+        options=["Carga", "Transacciones"],
+        index=0,
+    )
     st.header("Configuración IA")
     use_ai = st.toggle("Usar IA para categorizar", value=False)
     ai_provider = st.selectbox("Proveedor IA", options=["OpenAI", "Gemini"], index=0)
@@ -158,7 +306,10 @@ drive_config = DriveConfig(
     folder_name=drive_config.folder_name,
     db_name=drive_db_name.strip() or drive_config.db_name,
 )
-local_db_path = os.path.join(tempfile.gettempdir(), drive_config.db_name)
+local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
+guardar_historico = True
+mostrar_historico = True
+mostrar_progreso_pdf = True
 
 if drive_enabled and "drive_db_ready" not in st.session_state:
     with st.spinner("Conectando con Google Drive..."):
@@ -185,314 +336,315 @@ elif not drive_enabled:
     mostrar_historico = st.toggle("Mostrar histórico", value=True)
     mostrar_progreso_pdf = st.toggle("Mostrar lectura de PDF", value=True)
 
-uploaded_files = st.file_uploader(
-    "Archivos financieros (PDF, CSV, XLS, XLSX)",
-    type=["pdf", "csv", "xls", "xlsx"],
-    accept_multiple_files=True,
-)
+if menu_option == "Carga":
+    uploaded_files = st.file_uploader(
+        "Archivos financieros (PDF, CSV, XLS, XLSX)",
+        type=["pdf", "csv", "xls", "xlsx"],
+        accept_multiple_files=True,
+    )
 
-if uploaded_files:
-    hashes = hash_uploaded_files(uploaded_files)
-    duplicate_groups = [
-        {"hash": digest, "archivos": ", ".join(names), "cantidad": len(names)}
-        for digest, names in hashes.items()
-        if len(names) > 1
-    ]
-    if duplicate_groups:
-        st.subheader("Archivos duplicados detectados (hash)")
-        st.dataframe(pd.DataFrame(duplicate_groups), use_container_width=True)
-    else:
-        st.success("No se detectaron archivos duplicados en la carga.")
-
-    if st.button("Procesar archivos"):
-        status = st.status("Procesando documentos...", expanded=True)
-        progress_bar = st.progress(0.0)
-        log_placeholder = st.empty()
-        logs_preview: List[str] = []
-        progress_state = {
-            "file_index": 0,
-            "total_files": max(len(uploaded_files), 1),
-            "page": 0,
-            "total_pages": 0,
-        }
-
-        def progress_callback(payload: Dict[str, object]) -> None:
-            event = payload.get("event")
-            if event == "file_start":
-                progress_state["file_index"] = int(payload.get("index") or 0)
-                progress_state["total_files"] = int(payload.get("total") or 1)
-                progress_state["page"] = 0
-                progress_state["total_pages"] = 0
-                logs_preview.append(
-                    f"📄 Leyendo {payload.get('filename')} ({progress_state['file_index']}/"
-                    f"{progress_state['total_files']})"
-                )
-            elif event == "pdf_text_page":
-                progress_state["page"] = int(payload.get("page") or 0)
-                progress_state["total_pages"] = int(payload.get("total_pages") or 0)
-                logs_preview.append(
-                    f"🔎 Texto página {progress_state['page']}/{progress_state['total_pages']}"
-                )
-            elif event == "pdf_text_gemini":
-                logs_preview.append("🤖 OCR Gemini en progreso")
-            elif event == "pdf_transactions_page":
-                progress_state["page"] = int(payload.get("page") or 0)
-                progress_state["total_pages"] = int(payload.get("total_pages") or 0)
-                rows = int(payload.get("rows") or 0)
-                logs_preview.append(
-                    f"✅ Transacciones página {progress_state['page']}/"
-                    f"{progress_state['total_pages']} (+{rows})"
-                )
-            elif event == "file_error":
-                logs_preview.append(f"⚠️ Error en {payload.get('filename')}: {payload.get('error')}")
-            elif event == "file_end":
-                logs_preview.append(f"✔️ Archivo terminado: {payload.get('filename')}")
-
-            total_files = max(progress_state["total_files"], 1)
-            if event == "file_end":
-                progress_value = (progress_state["file_index"]) / total_files
-            elif progress_state["total_pages"]:
-                progress_value = (
-                    (progress_state["file_index"] - 1)
-                    + (progress_state["page"] / progress_state["total_pages"])
-                ) / total_files
-            else:
-                progress_value = (progress_state["file_index"] - 1) / total_files
-
-            progress_bar.progress(min(max(progress_value, 0.0), 1.0))
-            if logs_preview:
-                log_placeholder.markdown("\n".join(logs_preview[-10:]))
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            for uploaded in uploaded_files:
-                target_path = os.path.join(temp_dir, uploaded.name)
-                with open(target_path, "wb") as handle:
-                    handle.write(uploaded.getbuffer())
-
-            output_path = os.path.join(temp_dir, "EstadoFinanciero.xlsx")
-            transactions, metas, duplicated_docs, logs = process_folder(
-                temp_dir,
-                output_path,
-                use_ai=use_ai,
-                ai_provider="gemini" if ai_provider == "Gemini" else "openai",
-                openai_model=model,
-                openai_api_key=api_key if use_ai else None,
-                gemini_api_key=gemini_api_key or None,
-                gemini_model=gemini_model,
-                progress_callback=progress_callback if mostrar_progreso_pdf else None,
-            )
-            progress_bar.progress(1.0)
-            status.update(label="Procesamiento completado.", state="complete", expanded=False)
-            outputs = build_outputs(transactions, metas)
-            summary = generate_summary(transactions)
-
-            st.subheader("Resumen ejecutivo")
-            st.text(summary)
-
-            if drive_enabled and st.session_state.get("drive_ready"):
-                create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
-                service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
-                if error:
-                    st.warning(f"No se pudo conectar a Drive: {error}")
-                else:
-                    ok, upload_error = upload_file(
-                        service,
-                        resolved_folder_id,
-                        drive_config.db_name,
-                        local_db_path,
-                    )
-                    if ok:
-                        st.success("BD guardada en Google Drive.")
-                    elif upload_error:
-                        st.warning(upload_error)
-
-            st.subheader("Estado financiero mensual")
-            transactions_df = outputs["Transacciones"].copy()
-            edited_outputs = outputs
-            if transactions_df.empty:
-                st.info("No hay transacciones disponibles para editar o graficar.")
-            else:
-                transactions_df["Eliminar"] = False
-                editable_transactions = st.data_editor(
-                    transactions_df,
-                    use_container_width=True,
-                    num_rows="dynamic",
-                    column_config={
-                        "Eliminar": st.column_config.CheckboxColumn(
-                            "Eliminar",
-                            help="Marca para excluir la transacción del análisis.",
-                        ),
-                    },
-                )
-
-                cleaned_transactions = editable_transactions.loc[
-                    ~editable_transactions["Eliminar"]
-                ].drop(columns=["Eliminar"])
-                cleaned_transactions["mes"] = cleaned_transactions["fecha"].astype(str).str.slice(0, 7)
-                edited_outputs = build_outputs(cleaned_transactions, metas)
-
-                meses = sorted(cleaned_transactions["mes"].dropna().unique())
-                if meses:
-                    mes_seleccionado = st.selectbox(
-                        "Mes de análisis",
-                        options=meses,
-                        index=len(meses) - 1,
-                    )
-                else:
-                    mes_seleccionado = None
-
-                if mes_seleccionado:
-                    mes_df = cleaned_transactions[cleaned_transactions["mes"] == mes_seleccionado]
-                    ingresos = mes_df.loc[mes_df["monto_base"] > 0, "monto_base"].sum()
-                    gastos = mes_df.loc[mes_df["monto_base"] < 0, "monto_base"].sum()
-                    neto = ingresos + gastos
-
-                    col1, col2, col3 = st.columns(3)
-                    col1.metric("Ingresos", f"{ingresos:,.2f}")
-                    col2.metric("Gastos", f"{gastos:,.2f}")
-                    col3.metric("Neto", f"{neto:,.2f}")
-
-                    st.markdown("**PnL por categoría**")
-                    pnl_mes = edited_outputs["PnL_Mensual"]
-                    pnl_mes = pnl_mes[pnl_mes["mes"] == mes_seleccionado]
-                    if pnl_mes.empty:
-                        st.info("Sin datos de PnL para el mes seleccionado.")
-                    else:
-                        pnl_chart = pnl_mes.groupby("categoria")["monto_base"].sum().sort_values()
-                        st.bar_chart(pnl_chart)
-
-                st.markdown("**Cashflow mensual**")
-                cashflow = edited_outputs["Cashflow_Mensual"].pivot_table(
-                    index="mes",
-                    values="monto_base",
-                    aggfunc="sum",
-                )
-                if cashflow.empty:
-                    st.info("Sin datos de cashflow.")
-                else:
-                    st.line_chart(cashflow)
-
-                st.subheader("Transacciones (editadas)")
-                st.dataframe(cleaned_transactions, use_container_width=True)
-
-            st.subheader("PnL mensual")
-            st.dataframe(edited_outputs["PnL_Mensual"], use_container_width=True)
-
-            st.subheader("Cashflow mensual")
-            st.dataframe(edited_outputs["Cashflow_Mensual"], use_container_width=True)
-
-            st.subheader("Balance general (mensual)")
-            st.dataframe(edited_outputs["Balance_Mensual"], use_container_width=True)
-
-            st.subheader("Transacciones pendientes de revisión")
-            st.dataframe(edited_outputs["PendientesRevision"], use_container_width=True)
-
-            st.subheader("Documentos")
-            documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
-            st.dataframe(documentos_df, use_container_width=True)
-            if duplicated_docs:
-                st.subheader("Documentos duplicados (metadata)")
-                st.dataframe(pd.DataFrame(duplicated_docs), use_container_width=True)
-
-            if logs:
-                st.subheader("Errores")
-                st.dataframe(pd.DataFrame(logs), use_container_width=True)
-
-            if guardar_historico:
-                historico = save_history(transactions, metas)
-                st.success(
-                    "Histórico actualizado: "
-                    f"{historico['transacciones']} transacciones, "
-                    f"{historico['documentos']} documentos."
-                )
-
-            with open(output_path, "rb") as handle:
-                st.download_button(
-                    "Descargar Excel",
-                    data=handle.read(),
-                    file_name="EstadoFinanciero.xlsx",
-                )
-            if drive_enabled and os.path.exists(local_db_path):
-                with open(local_db_path, "rb") as handle:
-                    st.download_button(
-                        "Descargar BD (SQLite)",
-                        data=handle.read(),
-                        file_name=drive_config.db_name,
-                    )
-else:
-    st.info("Carga al menos un archivo para comenzar.")
-
-if mostrar_historico:
-    st.divider()
-    st.header("Consulta del histórico")
-    historico_df = load_history()
-    if historico_df.empty:
-        st.info("No hay histórico disponible aún.")
-    else:
-        historico_df["fecha"] = pd.to_datetime(historico_df["fecha"], errors="coerce")
-        min_date = historico_df["fecha"].min()
-        max_date = historico_df["fecha"].max()
-        if pd.isna(min_date) or pd.isna(max_date):
-            st.warning("No se pudo interpretar la fecha en el histórico.")
-            filtered = historico_df
+    if uploaded_files:
+        hashes = hash_uploaded_files(uploaded_files)
+        duplicate_groups = [
+            {"hash": digest, "archivos": ", ".join(names), "cantidad": len(names)}
+            for digest, names in hashes.items()
+            if len(names) > 1
+        ]
+        if duplicate_groups:
+            st.subheader("Archivos duplicados detectados (hash)")
+            st.dataframe(pd.DataFrame(duplicate_groups), use_container_width=True)
         else:
-            col_a, col_b = st.columns([2, 1])
-            with col_a:
-                rango = st.date_input(
-                    "Rango de fechas",
-                    value=(min_date.date(), max_date.date()),
-                    min_value=min_date.date(),
-                    max_value=max_date.date(),
+            st.success("No se detectaron archivos duplicados en la carga.")
+
+        processed_hashes = st.session_state.get("processed_hashes", set())
+        current_hashes = {hash_uploaded_file(file): file for file in uploaded_files}
+        new_hashes = [digest for digest in current_hashes if digest not in processed_hashes]
+        if new_hashes:
+            new_files = [current_hashes[digest] for digest in new_hashes]
+            with st.spinner("Procesando nuevos archivos y cargando en la BD..."):
+                counts = ingest_uploaded_files(
+                    new_files,
+                    local_db_path,
+                    use_ai=use_ai,
+                    ai_provider="gemini" if ai_provider == "Gemini" else "openai",
+                    openai_model=model,
+                    openai_api_key=api_key if use_ai else None,
+                    gemini_api_key=gemini_api_key or None,
+                    gemini_model=gemini_model,
+                    drive_enabled=drive_enabled,
+                    drive_config=drive_config,
+                    drive_status_placeholder=drive_status_placeholder,
+                    guardar_historico=guardar_historico,
                 )
-            with col_b:
-                texto = st.text_input("Buscar descripción", value="")
-            categoria = st.selectbox(
-                "Filtrar por categoría",
-                options=["Todas"] + sorted(historico_df["categoria"].dropna().unique().tolist()),
-                index=0,
+            st.session_state["processed_hashes"] = processed_hashes.union(new_hashes)
+            st.success(
+                "Archivos procesados. "
+                f"Nuevas transacciones: {counts['transacciones']} · "
+                f"Documentos registrados: {counts['documentos']}."
             )
-            with st.expander("Filtros avanzados", expanded=False):
-                cuentas = sorted(historico_df["cuenta"].dropna().unique().tolist())
-                monedas = sorted(historico_df["moneda"].dropna().unique().tolist())
-                tipos = sorted(historico_df["tipo"].dropna().unique().tolist())
-                cuentas_sel = st.multiselect("Cuenta / producto", options=cuentas)
-                monedas_sel = st.multiselect("Moneda", options=monedas)
-                tipos_sel = st.multiselect("Tipo", options=tipos)
-                excluir_duplicados = st.checkbox("Excluir duplicados", value=False)
-                if "monto" in historico_df.columns and not historico_df["monto"].dropna().empty:
-                    monto_min = float(historico_df["monto"].min())
-                    monto_max = float(historico_df["monto"].max())
-                    rango_monto = st.slider(
-                        "Rango de monto",
-                        min_value=monto_min,
-                        max_value=monto_max,
-                        value=(monto_min, monto_max),
+
+        if st.button("Procesar archivos"):
+            status = st.status("Procesando documentos...", expanded=True)
+            progress_bar = st.progress(0.0)
+            log_placeholder = st.empty()
+            logs_preview: List[str] = []
+            progress_state = {
+                "file_index": 0,
+                "total_files": max(len(uploaded_files), 1),
+                "page": 0,
+                "total_pages": 0,
+            }
+
+            def progress_callback(payload: Dict[str, object]) -> None:
+                event = payload.get("event")
+                if event == "file_start":
+                    progress_state["file_index"] = int(payload.get("index") or 0)
+                    progress_state["total_files"] = int(payload.get("total") or 1)
+                    progress_state["page"] = 0
+                    progress_state["total_pages"] = 0
+                    logs_preview.append(
+                        f"📄 Leyendo {payload.get('filename')} ({progress_state['file_index']}/"
+                        f"{progress_state['total_files']})"
                     )
+                elif event == "pdf_text_page":
+                    progress_state["page"] = int(payload.get("page") or 0)
+                    progress_state["total_pages"] = int(payload.get("total_pages") or 0)
+                    logs_preview.append(
+                        f"🔎 Texto página {progress_state['page']}/{progress_state['total_pages']}"
+                    )
+                elif event == "pdf_text_gemini":
+                    logs_preview.append("🤖 OCR Gemini en progreso")
+                elif event == "pdf_transactions_page":
+                    progress_state["page"] = int(payload.get("page") or 0)
+                    progress_state["total_pages"] = int(payload.get("total_pages") or 0)
+                    rows = int(payload.get("rows") or 0)
+                    logs_preview.append(
+                        f"✅ Transacciones página {progress_state['page']}/"
+                        f"{progress_state['total_pages']} (+{rows})"
+                    )
+                elif event == "file_error":
+                    logs_preview.append(
+                        f"⚠️ Error en {payload.get('filename')}: {payload.get('error')}"
+                    )
+                elif event == "file_end":
+                    logs_preview.append(f"✔️ Archivo terminado: {payload.get('filename')}")
+
+                total_files = max(progress_state["total_files"], 1)
+                if event == "file_end":
+                    progress_value = (progress_state["file_index"]) / total_files
+                elif progress_state["total_pages"]:
+                    progress_value = (
+                        (progress_state["file_index"] - 1)
+                        + (progress_state["page"] / progress_state["total_pages"])
+                    ) / total_files
                 else:
-                    rango_monto = None
-            filtered = historico_df[
-                (historico_df["fecha"] >= pd.to_datetime(rango[0]))
-                & (historico_df["fecha"] <= pd.to_datetime(rango[1]))
+                    progress_value = (progress_state["file_index"] - 1) / total_files
+
+                progress_bar.progress(min(max(progress_value, 0.0), 1.0))
+                if logs_preview:
+                    log_placeholder.markdown("\n".join(logs_preview[-10:]))
+
+            with tempfile.TemporaryDirectory() as temp_dir:
+                for uploaded in uploaded_files:
+                    target_path = os.path.join(temp_dir, uploaded.name)
+                    with open(target_path, "wb") as handle:
+                        handle.write(uploaded.getbuffer())
+
+                output_path = os.path.join(temp_dir, "EstadoFinanciero.xlsx")
+                transactions, metas, duplicated_docs, logs = process_folder(
+                    temp_dir,
+                    output_path,
+                    use_ai=use_ai,
+                    ai_provider="gemini" if ai_provider == "Gemini" else "openai",
+                    openai_model=model,
+                    openai_api_key=api_key if use_ai else None,
+                    gemini_api_key=gemini_api_key or None,
+                    gemini_model=gemini_model,
+                    progress_callback=progress_callback if mostrar_progreso_pdf else None,
+                )
+                progress_bar.progress(1.0)
+                status.update(label="Procesamiento completado.", state="complete", expanded=False)
+                outputs = build_outputs(transactions, metas)
+                summary = generate_summary(transactions)
+
+                st.subheader("Resumen ejecutivo")
+                st.text(summary)
+
+                if drive_enabled and st.session_state.get("drive_ready"):
+                    create_sqlite_db(local_db_path, outputs, metas, duplicated_docs, logs)
+                    service, error, resolved_folder_id = get_drive_service_and_folder(drive_config)
+                    if error:
+                        st.warning(f"No se pudo conectar a Drive: {error}")
+                    else:
+                        ok, upload_error = upload_file(
+                            service,
+                            resolved_folder_id,
+                            drive_config.db_name,
+                            local_db_path,
+                        )
+                        if ok:
+                            st.success("BD guardada en Google Drive.")
+                        elif upload_error:
+                            st.warning(upload_error)
+
+                st.subheader("Estado financiero mensual")
+                transactions_df = outputs["Transacciones"].copy()
+                edited_outputs = outputs
+                if transactions_df.empty:
+                    st.info("No hay transacciones disponibles para editar o graficar.")
+                else:
+                    transactions_df["Eliminar"] = False
+                    editable_transactions = st.data_editor(
+                        transactions_df,
+                        use_container_width=True,
+                        num_rows="dynamic",
+                        column_config={
+                            "Eliminar": st.column_config.CheckboxColumn(
+                                "Eliminar",
+                                help="Marca para excluir la transacción del análisis.",
+                            ),
+                        },
+                    )
+
+                    cleaned_transactions = editable_transactions.loc[
+                        ~editable_transactions["Eliminar"]
+                    ].drop(columns=["Eliminar"])
+                    cleaned_transactions["mes"] = cleaned_transactions["fecha"].astype(str).str.slice(
+                        0, 7
+                    )
+                    edited_outputs = build_outputs(cleaned_transactions, metas)
+
+                    meses = sorted(cleaned_transactions["mes"].dropna().unique())
+                    if meses:
+                        mes_seleccionado = st.selectbox(
+                            "Mes de análisis",
+                            options=meses,
+                            index=len(meses) - 1,
+                        )
+                    else:
+                        mes_seleccionado = None
+
+                    if mes_seleccionado:
+                        mes_df = cleaned_transactions[
+                            cleaned_transactions["mes"] == mes_seleccionado
+                        ]
+                        ingresos = mes_df.loc[mes_df["monto_base"] > 0, "monto_base"].sum()
+                        gastos = mes_df.loc[mes_df["monto_base"] < 0, "monto_base"].sum()
+                        neto = ingresos + gastos
+
+                        col1, col2, col3 = st.columns(3)
+                        col1.metric("Ingresos", f"{ingresos:,.2f}")
+                        col2.metric("Gastos", f"{gastos:,.2f}")
+                        col3.metric("Neto", f"{neto:,.2f}")
+
+                        st.markdown("**PnL por categoría**")
+                        pnl_mes = edited_outputs["PnL_Mensual"]
+                        pnl_mes = pnl_mes[pnl_mes["mes"] == mes_seleccionado]
+                        if pnl_mes.empty:
+                            st.info("Sin datos de PnL para el mes seleccionado.")
+                        else:
+                            pnl_chart = pnl_mes.groupby("categoria")["monto_base"].sum().sort_values()
+                            st.bar_chart(pnl_chart)
+
+                    st.markdown("**Cashflow mensual**")
+                    cashflow = edited_outputs["Cashflow_Mensual"].pivot_table(
+                        index="mes",
+                        values="monto_base",
+                        aggfunc="sum",
+                    )
+                    if cashflow.empty:
+                        st.info("Sin datos de cashflow.")
+                    else:
+                        st.line_chart(cashflow)
+
+                    st.subheader("Transacciones (editadas)")
+                    st.dataframe(cleaned_transactions, use_container_width=True)
+
+                st.subheader("PnL mensual")
+                st.dataframe(edited_outputs["PnL_Mensual"], use_container_width=True)
+
+                st.subheader("Cashflow mensual")
+                st.dataframe(edited_outputs["Cashflow_Mensual"], use_container_width=True)
+
+                st.subheader("Balance general (mensual)")
+                st.dataframe(edited_outputs["Balance_Mensual"], use_container_width=True)
+
+                st.subheader("Transacciones pendientes de revisión")
+                st.dataframe(edited_outputs["PendientesRevision"], use_container_width=True)
+
+                st.subheader("Documentos")
+                documentos_df = pd.DataFrame([meta.__dict__ for meta in metas])
+                st.dataframe(documentos_df, use_container_width=True)
+                if duplicated_docs:
+                    st.subheader("Documentos duplicados (metadata)")
+                    st.dataframe(pd.DataFrame(duplicated_docs), use_container_width=True)
+
+                if logs:
+                    st.subheader("Errores")
+                    st.dataframe(pd.DataFrame(logs), use_container_width=True)
+
+                if guardar_historico:
+                    historico = save_history(transactions, metas)
+                    st.success(
+                        "Histórico actualizado: "
+                        f"{historico['transacciones']} transacciones, "
+                        f"{historico['documentos']} documentos."
+                    )
+
+                with open(output_path, "rb") as handle:
+                    st.download_button(
+                        "Descargar Excel",
+                        data=handle.read(),
+                        file_name="EstadoFinanciero.xlsx",
+                    )
+                if drive_enabled and os.path.exists(local_db_path):
+                    with open(local_db_path, "rb") as handle:
+                        st.download_button(
+                            "Descargar BD (SQLite)",
+                            data=handle.read(),
+                            file_name=drive_config.db_name,
+                        )
+    else:
+        st.info("Carga al menos un archivo para comenzar.")
+
+if menu_option == "Transacciones":
+    st.header("Pantalla de transacciones")
+    st.caption("Consulta la base consolidada desde la BD local o sincronizada.")
+    transactions_db = load_transactions_db(local_db_path)
+    if transactions_db.empty:
+        st.info("Todavía no hay transacciones cargadas en la BD.")
+        if mostrar_historico:
+            st.caption("Buscando en el histórico local...")
+            historico_df = load_history()
+            if historico_df.empty:
+                st.info("No hay histórico disponible aún.")
+            else:
+                st.dataframe(historico_df, use_container_width=True)
+    else:
+        transactions_db["fecha"] = pd.to_datetime(transactions_db["fecha"], errors="coerce")
+        min_date = transactions_db["fecha"].min()
+        max_date = transactions_db["fecha"].max()
+        col_a, col_b = st.columns([2, 1])
+        with col_a:
+            rango = st.date_input(
+                "Rango de fechas",
+                value=(
+                    min_date.date() if pd.notna(min_date) else None,
+                    max_date.date() if pd.notna(max_date) else None,
+                ),
+            )
+        with col_b:
+            texto = st.text_input("Buscar descripción", value="")
+        filtered = transactions_db
+        if isinstance(rango, tuple) and len(rango) == 2 and all(rango):
+            filtered = filtered[
+                (filtered["fecha"] >= pd.to_datetime(rango[0]))
+                & (filtered["fecha"] <= pd.to_datetime(rango[1]))
             ]
-            if texto:
-                filtered = filtered[
-                    filtered["descripcion"].str.contains(texto, case=False, na=False)
-                ]
-            if categoria != "Todas":
-                filtered = filtered[filtered["categoria"] == categoria]
-            if cuentas_sel:
-                filtered = filtered[filtered["cuenta"].isin(cuentas_sel)]
-            if monedas_sel:
-                filtered = filtered[filtered["moneda"].isin(monedas_sel)]
-            if tipos_sel:
-                filtered = filtered[filtered["tipo"].isin(tipos_sel)]
-            if rango_monto:
-                filtered = filtered[
-                    (filtered["monto"] >= rango_monto[0])
-                    & (filtered["monto"] <= rango_monto[1])
-                ]
-            if excluir_duplicados and "es_duplicado" in filtered.columns:
-                filtered = filtered[~filtered["es_duplicado"]]
+        if texto:
+            filtered = filtered[
+                filtered["descripcion"].str.contains(texto, case=False, na=False)
+            ]
         st.caption(
             f"Transacciones encontradas: {filtered.shape[0]} | "
             f"Neto: {filtered['monto'].sum():,.2f}"
