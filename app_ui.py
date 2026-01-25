@@ -197,6 +197,7 @@ def sync_drive_db(
                 drive_config.db_name,
                 local_db_path,
                 shared_drive_id=drive_config.shared_drive_id,
+                delegate_subject=drive_config.delegate_subject,
             )
             if ok:
                 st.session_state["drive_last_uploaded_mtime"] = local_mtime
@@ -347,6 +348,7 @@ def ingest_uploaded_files(
                     drive_config.db_name,
                     db_path,
                     shared_drive_id=drive_config.shared_drive_id,
+                    delegate_subject=drive_config.delegate_subject,
                 )
                 if ok:
                     drive_status_placeholder.success("BD actualizada en Google Drive.")
@@ -668,6 +670,8 @@ if menu_option == "Carga":
                             resolved_folder_id,
                             drive_config.db_name,
                             local_db_path,
+                            shared_drive_id=drive_config.shared_drive_id,
+                            delegate_subject=drive_config.delegate_subject,
                         )
                         if ok:
                             st.success("BD guardada en Google Drive.")
