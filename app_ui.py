@@ -393,7 +393,7 @@ with st.sidebar:
         index=0,
     )
     st.header("Configuración IA")
-    use_ai = st.toggle("Usar IA para categorizar", value=False)
+    use_ai = st.toggle("Usar IA para categorizar", value=True)
     ai_provider = st.selectbox("Proveedor IA", options=["OpenAI", "Gemini"], index=0)
     default_key = os.getenv("OPENAI_API_KEY", "")
     api_key = st.text_input("OPENAI_API_KEY", value=default_key, type="password")

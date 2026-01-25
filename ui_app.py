@@ -407,6 +407,7 @@ def ingest_uploaded_files(
     db_path: str,
     gemini_api_key: str,
     gemini_model: str,
+    use_ai: bool,
     use_ai_ocr: bool,
     ocr_mode: str,
     use_ai_validation: bool,
@@ -425,6 +426,7 @@ def ingest_uploaded_files(
         transactions, metas, duplicated_docs, logs = process_folder(
             str(tmp_path),
             str(output_path),
+            use_ai=use_ai,
             ai_provider="gemini",
             gemini_api_key=gemini_api_key or None,
             gemini_model=gemini_model,
@@ -803,6 +805,7 @@ if menu_option == "Carga":
 
 st.markdown("## Opciones de IA")
 st.caption("Define cómo se ejecuta el OCR y la validación con IA.")
+use_ai = st.toggle("Usar IA para categorizar transacciones", value=True)
 ai_col1, ai_col2, ai_col3, ai_col4 = st.columns(4)
 with ai_col1:
     use_ai_ocr = st.toggle("Usar OCR con IA", value=True)
@@ -883,6 +886,7 @@ if st.button("Generar estado financiero", type="primary"):
                     transactions, metas, duplicated_docs, logs = process_folder(
                         str(tmp_path),
                         str(output_path),
+                        use_ai=use_ai,
                         ai_provider="gemini",
                         gemini_api_key=gemini_api_key or None,
                         gemini_model=gemini_model,
@@ -959,6 +963,7 @@ if uploaded_files:
                 local_db_path,
                 gemini_api_key,
                 gemini_model,
+                use_ai,
                 use_ai_ocr,
                 "force" if "Forzar" in ocr_mode_label else "auto",
                 use_ai_validation,
