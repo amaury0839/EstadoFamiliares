@@ -181,6 +181,13 @@ def _resolve_drive_context(
                     None,
                     "GOOGLE_DRIVE_FOLDER_ID no pertenece a la unidad compartida indicada.",
                 )
+        if shared_drive_as_drive_id and not inferred_from_folder:
+            return (
+                None,
+                None,
+                "GOOGLE_DRIVE_FOLDER_ID está en Mi unidad. Usa una carpeta dentro de la unidad "
+                "compartida indicada o elimina GOOGLE_DRIVE_SHARED_DRIVE_ID.",
+            )
         return folder_id, inferred_from_folder or shared_drive_as_drive_id, None
 
     if shared_drive_as_folder_id:
