@@ -70,44 +70,15 @@ def get_drive_service() -> Tuple[Optional[object], Optional[str]]:
 def resolve_folder_id(service: object, config: DriveConfig) -> Tuple[Optional[str], Optional[str]]:
     if config.folder_id:
         return config.folder_id, None
+    if config.shared_drive_id:
+        inferred_drive_id = _infer_shared_drive_id(service, config.shared_drive_id)
+        if inferred_drive_id:
+            return config.shared_drive_id, None
+    shared_drive_id = _normalize_shared_drive_id(service, config.shared_drive_id, None)
     query = (
         "mimeType='application/vnd.google-apps.folder' "
         f"and name='{config.folder_name}' and trashed=false"
     )
-    list_kwargs = {
-        "q": query,
-        "fields": "files(id, name)",
-        "pageSize": 1,
-        "supportsAllDrives": True,
-        "includeItemsFromAllDrives": True,
-    }
-    if config.shared_drive_id:
-        list_kwargs.update(
-            {
-                "corpora": "drive",
-                "driveId": config.shared_drive_id,
-            }
-        )
-    response = service.files().list(**list_kwargs).execute()
-    files = response.get("files", [])
-    if files:
-        return files[0]["id"], None
-    metadata = {"name": config.folder_name, "mimeType": "application/vnd.google-apps.folder"}
-    create_kwargs = {
-        "body": metadata,
-        "fields": "id",
-        "supportsAllDrives": True,
-    }
-    if config.shared_drive_id:
-        create_kwargs["driveId"] = config.shared_drive_id
-    created = service.files().create(**create_kwargs).execute()
-    return created.get("id"), None
-
-
-def find_file_in_folder(
-    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
-) -> Optional[str]:
-    query = f"'{folder_id}' in parents and name='{filename}' and trashed=false"
     list_kwargs = {
         "q": query,
         "fields": "files(id, name)",
@@ -120,6 +91,73 @@ def find_file_in_folder(
             {
                 "corpora": "drive",
                 "driveId": shared_drive_id,
+            }
+        )
+    response = service.files().list(**list_kwargs).execute()
+    files = response.get("files", [])
+    if files:
+        return files[0]["id"], None
+    metadata = {"name": config.folder_name, "mimeType": "application/vnd.google-apps.folder"}
+    if shared_drive_id:
+        metadata["parents"] = [shared_drive_id]
+    create_kwargs = {
+        "body": metadata,
+        "fields": "id",
+        "supportsAllDrives": True,
+    }
+    if shared_drive_id:
+        create_kwargs["driveId"] = shared_drive_id
+    created = service.files().create(**create_kwargs).execute()
+    return created.get("id"), None
+
+
+def _infer_shared_drive_id(service: object, folder_id: str) -> Optional[str]:
+    try:
+        response = (
+            service.files()
+            .get(fileId=folder_id, fields="driveId", supportsAllDrives=True)
+            .execute()
+        )
+    except HttpError:
+        return None
+    drive_id = response.get("driveId")
+    if isinstance(drive_id, str) and drive_id.strip():
+        return drive_id
+    return None
+
+
+def _normalize_shared_drive_id(
+    service: object,
+    shared_drive_id: Optional[str],
+    folder_id: Optional[str],
+) -> Optional[str]:
+    if shared_drive_id:
+        inferred = _infer_shared_drive_id(service, shared_drive_id)
+        if inferred:
+            return inferred
+        return shared_drive_id
+    if folder_id:
+        return _infer_shared_drive_id(service, folder_id)
+    return None
+
+
+def find_file_in_folder(
+    service: object, folder_id: str, filename: str, shared_drive_id: Optional[str] = None
+) -> Optional[str]:
+    resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
+    query = f"'{folder_id}' in parents and name='{filename}' and trashed=false"
+    list_kwargs = {
+        "q": query,
+        "fields": "files(id, name)",
+        "pageSize": 1,
+        "supportsAllDrives": True,
+        "includeItemsFromAllDrives": True,
+    }
+    if resolved_drive_id:
+        list_kwargs.update(
+            {
+                "corpora": "drive",
+                "driveId": resolved_drive_id,
             }
         )
     response = service.files().list(**list_kwargs).execute()
@@ -156,8 +194,9 @@ def upload_file(
     mime_type: str = "application/x-sqlite3",
     shared_drive_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
+    resolved_drive_id = _normalize_shared_drive_id(service, shared_drive_id, folder_id)
     try:
-        file_id = find_file_in_folder(service, folder_id, filename, shared_drive_id)
+        file_id = find_file_in_folder(service, folder_id, filename, resolved_drive_id)
     except HttpError as exc:
         return False, f"Error al buscar el archivo en Google Drive: {exc}"
     media = MediaFileUpload(local_path, mimetype=mime_type, resumable=False)
