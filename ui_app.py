@@ -156,6 +156,7 @@ def build_drive_config() -> DriveConfig:
         folder_name=get_secret_value("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
         db_name=get_secret_value("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
         shared_drive_id=get_secret_value("GOOGLE_DRIVE_SHARED_DRIVE_ID") or None,
+        delegate_subject=get_secret_value("GOOGLE_DRIVE_DELEGATE_SUBJECT") or None,
     )
 
 
@@ -205,7 +206,7 @@ def create_sqlite_db(
 
 
 def get_drive_service_and_folder(config: DriveConfig) -> tuple[object | None, str | None, str]:
-    service, error = get_drive_service()
+    service, error = get_drive_service(config.delegate_subject)
     if error:
         return None, error, ""
     folder_id, error = resolve_folder_id(service, config)
@@ -499,6 +500,7 @@ def render_connections_dialog() -> None:
     st.caption("La configuración se lee desde los secrets del entorno.")
     st.code("GOOGLE_DRIVE_FOLDER_ID", language="text")
     st.code("GOOGLE_DRIVE_SHARED_DRIVE_ID", language="text")
+    st.code("GOOGLE_DRIVE_DELEGATE_SUBJECT", language="text")
     st.code("GOOGLE_DRIVE_DB_NAME", language="text")
     st.code("GOOGLE_DRIVE_SYNC", language="text")
     if st.button("Probar conexión con Google Drive", key="test_drive_connection"):
@@ -593,6 +595,7 @@ drive_config = DriveConfig(
     folder_name=drive_config.folder_name,
     db_name=drive_config.db_name,
     shared_drive_id=drive_config.shared_drive_id,
+    delegate_subject=drive_config.delegate_subject,
 )
 local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 
@@ -609,6 +612,7 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
                     folder_name=drive_config.folder_name,
                     db_name=drive_config.db_name,
                     shared_drive_id=drive_config.shared_drive_id,
+                    delegate_subject=drive_config.delegate_subject,
                 )
             st.session_state["drive_ready"] = True
             file_id = find_file_in_folder(
