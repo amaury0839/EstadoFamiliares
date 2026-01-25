@@ -240,8 +240,6 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[object | None, st
 
 
 def get_local_db_path(drive_enabled: bool, drive_db_name: str) -> str:
-    if drive_enabled:
-        return os.path.join(tempfile.gettempdir(), drive_db_name)
     os.makedirs(HISTORY_DIR, exist_ok=True)
     return os.path.join(HISTORY_DIR, drive_db_name)
 
