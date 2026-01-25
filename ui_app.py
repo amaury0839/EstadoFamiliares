@@ -156,7 +156,22 @@ def build_drive_config() -> DriveConfig:
         folder_name=get_secret_value("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
         db_name=get_secret_value("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
         shared_drive_id=get_secret_value("GOOGLE_DRIVE_SHARED_DRIVE_ID") or None,
+        delegate_subject=get_secret_value("GOOGLE_DRIVE_DELEGATE_SUBJECT") or None,
     )
+
+
+def sanitize_for_sqlite(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    df = df.copy()
+    object_columns = df.select_dtypes(include=["object"]).columns
+    for column in object_columns:
+        df[column] = df[column].map(
+            lambda value: json.dumps(value, ensure_ascii=False)
+            if isinstance(value, (list, dict, tuple, set))
+            else value
+        )
+    return df
 
 
 def create_sqlite_db(
@@ -190,22 +205,32 @@ def create_sqlite_db(
     if log_df.empty:
         log_df = pd.DataFrame(columns=["archivo", "error"])
     with sqlite3.connect(db_path) as conn:
-        outputs["Transacciones"].to_sql("transacciones", conn, if_exists="replace", index=False)
-        outputs["PnL_Mensual"].to_sql("pnl_mensual", conn, if_exists="replace", index=False)
-        outputs["Cashflow_Mensual"].to_sql(
+        sanitize_for_sqlite(outputs["Transacciones"]).to_sql(
+            "transacciones", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(outputs["PnL_Mensual"]).to_sql(
+            "pnl_mensual", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(outputs["Cashflow_Mensual"]).to_sql(
             "cashflow_mensual", conn, if_exists="replace", index=False
         )
-        outputs["Balance_Mensual"].to_sql("balance_mensual", conn, if_exists="replace", index=False)
-        outputs["PendientesRevision"].to_sql(
+        sanitize_for_sqlite(outputs["Balance_Mensual"]).to_sql(
+            "balance_mensual", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(outputs["PendientesRevision"]).to_sql(
             "pendientes_revision", conn, if_exists="replace", index=False
         )
-        documentos_df.to_sql("documentos", conn, if_exists="replace", index=False)
-        dup_df.to_sql("documentos_duplicados", conn, if_exists="replace", index=False)
-        log_df.to_sql("logs", conn, if_exists="replace", index=False)
+        sanitize_for_sqlite(documentos_df).to_sql(
+            "documentos", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(dup_df).to_sql(
+            "documentos_duplicados", conn, if_exists="replace", index=False
+        )
+        sanitize_for_sqlite(log_df).to_sql("logs", conn, if_exists="replace", index=False)
 
 
 def get_drive_service_and_folder(config: DriveConfig) -> tuple[object | None, str | None, str]:
-    service, error = get_drive_service()
+    service, error = get_drive_service(config.delegate_subject)
     if error:
         return None, error, ""
     folder_id, error = resolve_folder_id(service, config)
@@ -215,8 +240,6 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[object | None, st
 
 
 def get_local_db_path(drive_enabled: bool, drive_db_name: str) -> str:
-    if drive_enabled:
-        return os.path.join(tempfile.gettempdir(), drive_db_name)
     os.makedirs(HISTORY_DIR, exist_ok=True)
     return os.path.join(HISTORY_DIR, drive_db_name)
 
@@ -252,7 +275,7 @@ def append_sqlite_history(
             ]
 
         if not new_transactions.empty:
-            new_transactions.to_sql(
+            sanitize_for_sqlite(new_transactions).to_sql(
                 "transacciones",
                 conn,
                 if_exists="append" if existing_ids else "replace",
@@ -508,6 +531,7 @@ def render_connections_dialog() -> None:
     st.caption("La configuración se lee desde los secrets del entorno.")
     st.code("GOOGLE_DRIVE_FOLDER_ID", language="text")
     st.code("GOOGLE_DRIVE_SHARED_DRIVE_ID", language="text")
+    st.code("GOOGLE_DRIVE_DELEGATE_SUBJECT", language="text")
     st.code("GOOGLE_DRIVE_DB_NAME", language="text")
     st.code("GOOGLE_DRIVE_SYNC", language="text")
     if st.button("Probar conexión con Google Drive", key="test_drive_connection"):
@@ -602,6 +626,7 @@ drive_config = DriveConfig(
     folder_name=drive_config.folder_name,
     db_name=drive_config.db_name,
     shared_drive_id=drive_config.shared_drive_id,
+    delegate_subject=drive_config.delegate_subject,
 )
 local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
 
@@ -618,6 +643,7 @@ if drive_enabled and "drive_db_ready" not in st.session_state:
                     folder_name=drive_config.folder_name,
                     db_name=drive_config.db_name,
                     shared_drive_id=drive_config.shared_drive_id,
+                    delegate_subject=drive_config.delegate_subject,
                 )
             st.session_state["drive_ready"] = True
             file_id = find_file_in_folder(

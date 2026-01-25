@@ -65,6 +65,7 @@ def build_drive_config() -> DriveConfig:
         folder_name=os.getenv("GOOGLE_DRIVE_FOLDER_NAME", "EstadoFinanciero"),
         db_name=os.getenv("GOOGLE_DRIVE_DB_NAME", "EstadoFinanciero.sqlite"),
         shared_drive_id=os.getenv("GOOGLE_DRIVE_SHARED_DRIVE_ID") or None,
+        delegate_subject=os.getenv("GOOGLE_DRIVE_DELEGATE_SUBJECT") or None,
     )
 
 
@@ -114,7 +115,7 @@ def create_sqlite_db(
 
 
 def get_drive_service_and_folder(config: DriveConfig) -> tuple[Optional[object], Optional[str], str]:
-    service, error = get_drive_service()
+    service, error = get_drive_service(config.delegate_subject)
     if error:
         return None, error, ""
     folder_id, error = resolve_folder_id(service, config)
@@ -124,8 +125,6 @@ def get_drive_service_and_folder(config: DriveConfig) -> tuple[Optional[object],
 
 
 def get_local_db_path(drive_enabled: bool, drive_db_name: str) -> str:
-    if drive_enabled:
-        return os.path.join(tempfile.gettempdir(), drive_db_name)
     os.makedirs(HISTORY_DIR, exist_ok=True)
     return os.path.join(HISTORY_DIR, drive_db_name)
 
@@ -212,6 +211,9 @@ def ingest_uploaded_files(
     use_ai_extraction: bool,
     use_ai_ocr: bool,
     ocr_mode: str,
+    use_ai_ocr: bool,
+    ocr_mode: str,
+    use_ai_validation: bool,
     drive_enabled: bool,
     drive_config: DriveConfig,
     drive_status_placeholder,
@@ -237,6 +239,9 @@ def ingest_uploaded_files(
             use_ai_extraction=use_ai_extraction,
             use_ai_ocr=use_ai_ocr,
             ocr_mode=ocr_mode,
+            use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
+            ocr_mode=ocr_mode,
+            use_ai_validation=use_ai_validation,
         )
 
         counts = append_sqlite_history(
@@ -346,6 +351,11 @@ with st.sidebar:
         value=drive_config.shared_drive_id or "",
         help="Usa el ID de una unidad compartida si tu cuenta de servicio no tiene cuota.",
     )
+    drive_delegate_subject = st.text_input(
+        "GOOGLE_DRIVE_DELEGATE_SUBJECT",
+        value=drive_config.delegate_subject or "",
+        help="Correo del usuario a delegar (requiere delegación de dominio en Google Workspace).",
+    )
     drive_db_name = st.text_input("Nombre de la BD", value=drive_config.db_name)
     drive_status_placeholder = st.empty()
 
@@ -354,6 +364,7 @@ drive_config = DriveConfig(
     folder_name=drive_config.folder_name,
     db_name=drive_db_name.strip() or drive_config.db_name,
     shared_drive_id=drive_shared_id or None,
+    delegate_subject=drive_delegate_subject or None,
 )
 ai_needs_openai = use_ai or use_ai_validation or use_ai_extraction
 local_db_path = get_local_db_path(drive_enabled, drive_config.db_name)
@@ -430,6 +441,9 @@ if menu_option == "Carga":
                     use_ai_extraction=use_ai_extraction,
                     use_ai_ocr=use_ai_ocr and bool(gemini_api_key),
                     ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                    use_ai_ocr=use_ai_ocr,
+                    ocr_mode="force" if "Forzar" in ocr_mode_label else "auto",
+                    use_ai_validation=use_ai_validation,
                     drive_enabled=drive_enabled,
                     drive_config=drive_config,
                     drive_status_placeholder=drive_status_placeholder,

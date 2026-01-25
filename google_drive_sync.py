@@ -20,6 +20,7 @@ class DriveConfig:
     folder_name: str
     db_name: str
     shared_drive_id: Optional[str] = None
+    delegate_subject: Optional[str] = None
 
 
 def load_service_account_info() -> Tuple[Optional[dict], Optional[str]]:
@@ -58,11 +59,14 @@ def _sanitize_service_account_json(raw: str) -> str:
     return f"{raw[:match.start(2)]}{normalized_key}{raw[match.end(2):]}"
 
 
-def get_drive_service() -> Tuple[Optional[object], Optional[str]]:
+def get_drive_service(delegate_subject: Optional[str] = None) -> Tuple[Optional[object], Optional[str]]:
     info, error = load_service_account_info()
     if error:
         return None, error
     credentials = Credentials.from_service_account_info(info, scopes=DRIVE_SCOPES)
+    delegate_subject = (delegate_subject or os.getenv("GOOGLE_DRIVE_DELEGATE_SUBJECT", "")).strip()
+    if delegate_subject:
+        credentials = credentials.with_subject(delegate_subject)
     service = build("drive", "v3", credentials=credentials, cache_discovery=False)
     return service, None
 
@@ -177,6 +181,13 @@ def _resolve_drive_context(
                     None,
                     "GOOGLE_DRIVE_FOLDER_ID no pertenece a la unidad compartida indicada.",
                 )
+        if shared_drive_as_drive_id and not inferred_from_folder:
+            return (
+                None,
+                None,
+                "GOOGLE_DRIVE_FOLDER_ID está en Mi unidad. Usa una carpeta dentro de la unidad "
+                "compartida indicada o elimina GOOGLE_DRIVE_SHARED_DRIVE_ID.",
+            )
         return folder_id, inferred_from_folder or shared_drive_as_drive_id, None
 
     if shared_drive_as_folder_id:
@@ -228,7 +239,8 @@ def _format_quota_error(exc: HttpError) -> str:
     message = (
         "Error al subir a Google Drive: la cuenta de servicio no tiene cuota en Mi unidad. "
         "Usa una unidad compartida (shared drive) o delegación OAuth. "
-        "Configura GOOGLE_DRIVE_SHARED_DRIVE_ID si trabajas con una unidad compartida."
+        "Configura GOOGLE_DRIVE_SHARED_DRIVE_ID si trabajas con una unidad compartida "
+        "o GOOGLE_DRIVE_DELEGATE_SUBJECT si usarás delegación."
     )
     return f"{message} Detalle: {exc}"
 
