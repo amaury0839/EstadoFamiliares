@@ -48,6 +48,25 @@ from config_store import (
     verify_user,
 )
 
+from wealth_tracker import (
+    SUPPORTED_ACCOUNT_TYPES,
+    SUPPORTED_BACKUP_PROVIDERS,
+    SUPPORTED_CURRENCIES,
+    add_account,
+    create_backup_snapshot,
+    get_backup_settings,
+    get_migration_checklist,
+    get_profile,
+    get_summary,
+    init_wealth_db,
+    list_accounts,
+    list_backup_runs,
+    list_fx_rates,
+    update_backup_settings,
+    update_profile,
+    upsert_fx_rate,
+)
+
 
 DEFAULT_USERNAME = "aangeles"
 DEFAULT_PASSWORD = "123angeles"
@@ -1478,6 +1497,138 @@ def render_transactions_page(local_db_path: str):
     render_transactions_table(filtered)
 
 
+
+
+def format_money(amount: float, currency: str) -> str:
+    return f"{currency} {amount:,.2f}"
+
+
+def render_wealth_page(local_db_path: str) -> None:
+    init_wealth_db(local_db_path)
+    profile = get_profile(local_db_path)
+    summary = get_summary(local_db_path)
+    backup_settings = get_backup_settings(local_db_path)
+
+    st.markdown("## Patrimonio Local-First")
+    st.caption("Base inicial para el wealth tracker: moneda base, cuentas manuales, tasas FX y backups portables.")
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Activos", format_money(summary.total_assets_base, summary.base_currency))
+    col2.metric("Pasivos", format_money(summary.total_liabilities_base, summary.base_currency))
+    col3.metric("Patrimonio Neto", format_money(summary.net_worth_base, summary.base_currency))
+    col4.metric("Cuentas", summary.accounts_count)
+
+    with st.expander("1. Perfil patrimonial y moneda base", expanded=True):
+        with st.form("wealth_profile_form"):
+            profile_name = st.text_input("Nombre del perfil", value=profile.get("profile_name", "Patrimonio Personal"))
+            portfolio_name = st.text_input("Nombre del fondo/portafolio", value=profile.get("portfolio_name", "Fondo Patrimonial Personal"))
+            cols = st.columns(3)
+            with cols[0]:
+                base_currency = st.selectbox("Moneda base", list(SUPPORTED_CURRENCIES), index=list(SUPPORTED_CURRENCIES).index(profile.get("base_currency", "USD")))
+            with cols[1]:
+                display_currency = st.selectbox("Moneda de presentacion", list(SUPPORTED_CURRENCIES), index=list(SUPPORTED_CURRENCIES).index(profile.get("display_currency", "USD")))
+            with cols[2]:
+                initial_unit_value = st.number_input("Valor cuota inicial", min_value=0.01, value=float(profile.get("initial_unit_value", 100.0)), step=1.0)
+            submitted = st.form_submit_button("Guardar perfil")
+            if submitted:
+                update_profile(local_db_path, profile_name, portfolio_name, base_currency, display_currency, initial_unit_value)
+                st.success("Perfil patrimonial actualizado.")
+                st.rerun()
+
+    left, right = st.columns([1.2, 1])
+    with left:
+        with st.expander("2. Cuentas y saldos manuales", expanded=True):
+            with st.form("wealth_account_form"):
+                name = st.text_input("Nombre de cuenta o activo liquido")
+                cols = st.columns(4)
+                with cols[0]:
+                    account_type = st.selectbox("Tipo", list(SUPPORTED_ACCOUNT_TYPES))
+                with cols[1]:
+                    institution_name = st.text_input("Institucion")
+                with cols[2]:
+                    currency_code = st.selectbox("Moneda", list(SUPPORTED_CURRENCIES))
+                with cols[3]:
+                    balance_original = st.number_input("Saldo", value=0.0, step=100.0, format="%.2f")
+                notes = st.text_area("Notas", placeholder="Ej. cuenta de ahorros, broker US, tarjeta principal...")
+                is_liability = st.toggle("Es pasivo / deuda", value=False)
+                submit_account = st.form_submit_button("Agregar cuenta")
+                if submit_account:
+                    add_account(local_db_path, name, account_type, institution_name, currency_code, balance_original, notes, is_liability)
+                    st.success("Cuenta agregada.")
+                    st.rerun()
+
+            accounts = list_accounts(local_db_path)
+            if accounts:
+                accounts_df = pd.DataFrame(accounts)
+                accounts_df["tipo"] = accounts_df["is_liability"].map({0: "Activo", 1: "Pasivo"})
+                st.dataframe(accounts_df[["account_name", "account_type", "institution_name", "currency_code", "balance_original", "tipo", "notes"]], use_container_width=True)
+            else:
+                st.info("Aun no has agregado cuentas o pasivos manuales.")
+
+    with right:
+        with st.expander("3. Tasas de cambio USD / DOP / EUR", expanded=True):
+            with st.form("fx_form"):
+                cols = st.columns(4)
+                with cols[0]:
+                    rate_date = st.date_input("Fecha tasa")
+                with cols[1]:
+                    from_currency = st.selectbox("Desde", list(SUPPORTED_CURRENCIES), key="fx_from")
+                with cols[2]:
+                    to_currency = st.selectbox("Hacia", list(SUPPORTED_CURRENCIES), index=1, key="fx_to")
+                with cols[3]:
+                    rate = st.number_input("Tasa", min_value=0.000001, value=1.0, format="%.6f")
+                source = st.text_input("Fuente", value="MANUAL")
+                submit_fx = st.form_submit_button("Guardar tasa")
+                if submit_fx:
+                    upsert_fx_rate(local_db_path, rate_date.isoformat(), from_currency, to_currency, rate, source)
+                    st.success("Tasa guardada.")
+                    st.rerun()
+
+            fx_rates = list_fx_rates(local_db_path)
+            if fx_rates:
+                st.dataframe(pd.DataFrame(fx_rates), use_container_width=True, height=260)
+            else:
+                st.warning("Registra al menos las tasas que necesites para convertir entre USD, DOP y EUR.")
+
+    st.markdown("### 4. Backups y cambio de equipo")
+    back_left, back_right = st.columns([1.1, 0.9])
+    with back_left:
+        with st.form("backup_settings_form"):
+            provider_name = st.selectbox("Proveedor cloud", list(SUPPORTED_BACKUP_PROVIDERS), index=list(SUPPORTED_BACKUP_PROVIDERS).index(backup_settings.get("provider_name", "Otra carpeta")))
+            backup_folder = st.text_input("Carpeta cloud sincronizada", value=backup_settings.get("backup_folder", ""))
+            local_backup_folder = st.text_input("Carpeta backup local", value=backup_settings.get("local_backup_folder", ""))
+            cols = st.columns(3)
+            with cols[0]:
+                backup_on_close = st.toggle("Backup al cerrar", value=bool(backup_settings.get("backup_on_close", 1)))
+            with cols[1]:
+                daily_backup = st.toggle("Backup diario", value=bool(backup_settings.get("daily_backup", 1)))
+            with cols[2]:
+                keep_local_copy = st.toggle("Mantener copia local", value=bool(backup_settings.get("keep_local_copy", 1)))
+            save_backup_settings = st.form_submit_button("Guardar configuracion backup")
+            if save_backup_settings:
+                update_backup_settings(local_db_path, provider_name, backup_folder, local_backup_folder, backup_on_close, daily_backup, keep_local_copy)
+                st.success("Configuracion de backup actualizada.")
+                st.rerun()
+
+        if st.button("Crear backup ahora", type="primary"):
+            ok, message = create_backup_snapshot(local_db_path)
+            if ok:
+                st.success(message)
+            else:
+                st.error(message)
+
+        backup_runs = list_backup_runs(local_db_path)
+        if backup_runs:
+            st.dataframe(pd.DataFrame(backup_runs), use_container_width=True, height=220)
+
+    with back_right:
+        st.markdown("#### Guia para cambiar de equipo")
+        for step in get_migration_checklist():
+            st.markdown(f"- {step}")
+        st.info("Consejo: usa la misma passphrase de cifrado cuando implementemos backups cifrados para que puedas restaurar en otra Mac o PC sin friccion.")
+        if summary.last_backup_at:
+            st.caption(f"Ultimo backup exitoso: {summary.last_backup_at}")
+
 def render_config_page(local_db_path: str, drive_config: DriveConfig, drive_enabled: bool, drive_status_placeholder):
     """Renderiza la pagina de configuracion."""
 
@@ -1624,7 +1775,7 @@ with st.sidebar:
     st.markdown("### Menu")
     menu = st.radio(
         "Navegacion",
-        ["Inicio", "Carga", "Transacciones", "Configuracion"],
+        ["Inicio", "Patrimonio", "Carga", "Transacciones", "Configuracion"],
         label_visibility="collapsed",
     )
 
@@ -1723,6 +1874,9 @@ if menu == "Inicio":
                 <p style="color: #94a3b8;">Dashboard interactivo con graficos y reportes.</p>
             </div>
             """, unsafe_allow_html=True)
+
+elif menu == "Patrimonio":
+    render_wealth_page(local_db_path)
 
 elif menu == "Carga":
     render_upload_page(

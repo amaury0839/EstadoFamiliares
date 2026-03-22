@@ -54,3 +54,26 @@ streamlit run ui_app.py
 ```
 
 3. Carga tus documentos y descarga el Excel generado desde el navegador.
+
+
+## Modulo Patrimonial Local-First
+
+La app principal (`app_ui.py`) ahora incluye una seccion **Patrimonio** para iniciar el wealth tracker personal:
+
+- definir nombre del perfil y del fondo personal
+- configurar moneda base y moneda de presentacion (`USD`, `DOP`, `EUR`)
+- registrar cuentas manuales y pasivos
+- cargar tasas de cambio historicas/manuales
+- configurar carpeta de backup local y cloud (iCloud Drive, Google Drive, Dropbox u otra)
+- crear snapshots manuales de la base SQLite
+- seguir una guia rapida para migrar a otra Mac/PC
+
+### Flujo sugerido
+
+1. Ejecuta la UI con `streamlit run app_ui.py`.
+2. Entra al menu **Patrimonio**.
+3. Configura la moneda base de presentacion.
+4. Agrega cuentas/pasivos en USD, DOP o EUR.
+5. Registra las tasas de cambio relevantes.
+6. Configura la carpeta de backup local y la carpeta sincronizada en tu nube preferida.
+7. Usa **Crear backup ahora** antes de cambiar de equipo.
