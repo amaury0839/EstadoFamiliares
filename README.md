@@ -56,6 +56,10 @@ streamlit run ui_app.py
 3. Carga tus documentos y descarga el Excel generado desde el navegador.
 
 
+## Blueprint del producto patrimonial
+
+La vision ejecutiva, el modelo financiero, el alcance MVP y el roadmap de evolucion del wealth tracker quedaron documentados en `docs/product/wealth_tracker_blueprint.md`. Este documento sirve como referencia para alinear la base actual en Streamlit con una futura arquitectura desktop local-first para macOS.
+
 ## Modulo Patrimonial Local-First
 
 La app principal (`app_ui.py`) ahora incluye una seccion **Patrimonio** para iniciar el wealth tracker personal:
